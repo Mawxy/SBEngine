@@ -41,6 +41,12 @@ struct SearchParams {
     int max_depth = 40;
     double jockey_value = 0.0;  // chips credited for dominoing (worth of the jockey seat)
     double win_value = 60.0;    // chips credited for winning the game mid-hand
+    // Game equity instead of chips. Lines are scored by the chance of winning the GAME
+    // when the hand ends (match equity table at the end pools and next jockey), and bids
+    // by the equity of winning the lead at each price. jockey_value and win_value are not
+    // used (the table already prices both). Values are then in equity points:
+    // 100 * (P(I win) - P(opponent wins)) / 2, so +3.0 means about a 53% game.
+    bool equity = false;
     // PIMC overrates the lead (each sampled deal is searched with every tile visible).
     // Self-play measured the real lead value at about 0.4x the raw estimate, so bid
     // decisions shrink the gap between "I lead" and "they lead" by this factor.
@@ -89,11 +95,17 @@ enum OutcomeCode : int8_t { kOcOut = 0, kOcWinOther, kOcTie, kOcLossOther, kOcOp
 int8_t classify_hand_end(const Game& c, int p);
 // P(player p wins the game) at a finished hand: 1/0 if the game is over, else the table.
 double game_equity_after(const Game& c, int p);
+// Equity edge for player p at a finished hand, (P(p wins) - P(other wins)) / 2 (met_edge).
+// cost_p / cost_o are chips paid out of each pool before the hand (a bid), if any.
+double game_edge_after(const Game& c, int p, int cost_p = 0, int cost_o = 0);
+// Equity edge for player p from a chip estimate: p expects to net `chips` from the rest
+// of the hand, starting from these pools, with these chances of being jockey next hand.
+double edge_from_chips(int pool_p, int pool_o, double chips, double p_jockey = 0, double o_jockey = 0);
 Outcome outcome_from_codes(const int8_t* codes, int n, int stride = 1, const float* game = nullptr);
 
 struct MoveEval {
     Action action;
-    double ev = 0;  // chips
+    double ev = 0;  // chips (equity points with SearchParams::equity)
     double se = 0;  // standard error across determinizations
     int n = 0;
     Outcome outcome;  // for the player making the move
@@ -128,7 +140,8 @@ public:
     // After root_values on a position: follow this search's best line from `after`
     // (a child of that position) to the end of the hand and classify it for player p.
     // Uses the transposition table's moves where it has them, then greedy play.
-    int8_t follow_line(Game after, int p, float* game = nullptr);
+    // `end` (optional) receives the finished hand's state.
+    int8_t follow_line(Game after, int p, float* game = nullptr, Game* end = nullptr);
 
     int64_t nodes() const { return total_nodes_; }
     int last_depth() const { return last_depth_; }

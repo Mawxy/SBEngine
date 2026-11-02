@@ -22,6 +22,16 @@ const MetTable* met_builtin();  // null if none compiled in
 // P(I win the game) at the start of a hand. Pools of 0 or less mean that side has lost.
 double met_win(int my_pool, int opp_pool, int jockey_rel);
 
+// The same with fractional pools (bilinear between whole chips). Used to turn a chip
+// estimate into game equity at the search horizon.
+double met_win_frac(double my_pool, double opp_pool, int jockey_rel);
+
+// Game-equity edge for "me": (P(I win) - P(opponent wins)) / 2, so it runs from -0.5
+// to +0.5 and is exactly zero-sum between the two seats even if the table is not
+// perfectly symmetric. Equity search (SearchParams::equity) scores lines with this.
+double met_edge(int my_pool, int opp_pool, int jockey_rel);
+double met_edge_frac(double my_pool, double opp_pool, int jockey_rel);
+
 bool met_load(MetTable& t, const std::string& path);
 bool met_save(const MetTable& t, const std::string& path, const std::string& header);
 

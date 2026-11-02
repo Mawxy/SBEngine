@@ -9,7 +9,9 @@
 // every value plays the same deal sequences, so values are compared on equal luck.
 // Including the baseline in --values gives a control that should land near 50%.
 //
-// --param      jockey_value (chips credited for going out), win_value, or bid_calibration
+// --param      jockey_value (chips credited for going out), win_value, bid_calibration, or
+//              equity (1 = play and bid by game equity from the match equity table, 0 = chips;
+//              e.g. --param equity --values 0,1 --baseline 0 tests equity against chips)
 // --bidding    calibrated (default): bids come from the search, so jockey_value affects them.
 //              learned: the trained bidding model, which ignores jockey_value in bidding.
 // --models     folder with eval.bin / bid.bin / info.bin; omit for the untrained engine
@@ -109,8 +111,9 @@ void set_param(SearchParams& p, const std::string& name, double x) {
     if (name == "jockey_value") p.jockey_value = x;
     else if (name == "win_value") p.win_value = x;
     else if (name == "bid_calibration") p.bid_calibration = x;
+    else if (name == "equity") p.equity = x != 0;
     else {
-        std::fprintf(stderr, "unknown --param %s (use jockey_value, win_value or bid_calibration)\n", name.c_str());
+        std::fprintf(stderr, "unknown --param %s (use jockey_value, win_value, bid_calibration or equity)\n", name.c_str());
         std::exit(1);
     }
 }

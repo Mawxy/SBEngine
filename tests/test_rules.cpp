@@ -2,6 +2,7 @@
 // then random self-play with invariant checks.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
@@ -449,6 +450,83 @@ static void test_search_exact() {
     CHECK_EQ(exact, 300);
 }
 
+// Equity search ground truth: plain minimax on the game edge where the hand ends.
+static int brute_eq(const Game& g) {
+    const int me = g.to_move();
+    int best = -1000000000;
+    for (const Action& m : g.legal_actions()) {
+        Game c = g;
+        c.apply(m);
+        int v;
+        if (c.phase() != Phase::Play) v = int(std::lround(game_edge_after(c, me) * 10000));
+        else v = c.to_move() == me ? brute_eq(c) : -brute_eq(c);
+        best = std::max(best, v);
+    }
+    return best;
+}
+
+static void test_met_edge() {
+    for (int a = 1; a <= kMetPool; ++a)
+        for (int b = 1; b <= kMetPool; ++b) {
+            CHECK(std::fabs(met_edge(a, b, 0) + met_edge(b, a, 1)) < 1e-12);
+            CHECK(std::fabs(met_edge(a, b, 2) + met_edge(b, a, 2)) < 1e-12);
+            CHECK(std::fabs(met_edge_frac(a, b, 0) - met_edge(a, b, 0)) < 1e-9);
+            CHECK(met_edge(a, b, 2) > -0.5 && met_edge(a, b, 2) < 0.5);
+        }
+    CHECK(met_edge(0, 5, 2) == -0.5);
+    CHECK(met_edge(5, 0, 2) == 0.5);
+    // Halfway between pools lands between the neighbours.
+    const double lo = met_edge(10, 12, 2), hi = met_edge(11, 12, 2), mid = met_edge_frac(10.5, 12, 2);
+    CHECK(mid >= std::min(lo, hi) && mid <= std::max(lo, hi));
+    // A chip estimate of zero with no jockey information is the neutral table value.
+    CHECK(std::fabs(edge_from_chips(17, 9, 0) - met_edge(17, 9, 2)) < 1e-12);
+    CHECK(edge_from_chips(17, 9, 3) > edge_from_chips(17, 9, 0));
+    CHECK(edge_from_chips(17, 9, 0, 1, 0) > edge_from_chips(17, 9, 0, 0, 1));
+}
+
+static void test_search_exact_equity() {
+    // Equity search on the same small positions must match minimax on the end-of-hand edge.
+    SearchParams p;
+    p.nodes_per_det = 10'000'000;
+    p.max_depth = 60;
+    p.equity = true;
+    Searcher s(p, 16);
+    std::mt19937_64 rng(4242);
+    int exact = 0;
+    for (int i = 0; i < 300; ++i) {
+        std::array<int8_t, kNumTiles> o;
+        std::iota(o.begin(), o.end(), int8_t{0});
+        std::shuffle(o.begin(), o.end(), rng);
+        Snapshot snap;
+        snap.phase = Phase::Play;
+        snap.to_move = int(rng() % 2);
+        snap.pool = {1 + int(rng() % 30), 1 + int(rng() % 30)};
+        snap.jockey = int(rng() % 3) - 1;
+        for (int k = 0; k < 4; ++k) {
+            snap.hand[0] |= tile_bit(o[k]);
+            snap.hand[1] |= tile_bit(o[4 + k]);
+            snap.boneyard.push_back(o[8 + k]);
+        }
+        Game g;
+        g.load(snap);
+        const auto acts = g.legal_actions();
+        std::vector<int> vals;
+        s.root_values(g, acts, vals);
+        exact += s.last_exact();
+        const int me = g.to_move();
+        for (size_t k = 0; k < acts.size(); ++k) {
+            Game c = g;
+            c.apply(acts[k]);
+            int want;
+            if (c.phase() != Phase::Play) want = int(std::lround(game_edge_after(c, me) * 10000));
+            else want = c.to_move() == me ? brute_eq(c) : -brute_eq(c);
+            CHECK_EQ(vals[k], want);
+            CHECK(vals[k] >= -5000 && vals[k] <= 5000);
+        }
+    }
+    CHECK_EQ(exact, 300);
+}
+
 static void test_search_smoke() {
     // Analysis runs from a post-bid lead position.
     Game g;
@@ -477,11 +555,44 @@ static void test_search_smoke() {
     CHECK(be.suggestion.kind == Action::Bid);
 }
 
+static void test_search_smoke_equity() {
+    Game g;
+    g.set_pools(12, 20);
+    g.set_jockey(0);
+    g.deal(make_order({T(6, 4), T(1, 0), T(2, 0), T(3, 0), T(2, 1), T(3, 1), T(3, 2)},
+                      {T(5, 5), T(4, 1), T(5, 1), T(6, 1), T(4, 2), T(5, 2), T(6, 2)}));
+    SearchParams p;
+    p.determinizations = 16;
+    p.nodes_per_det = 5000;
+    p.equity = true;
+    View v(0);
+    v.new_game();
+    v.set_jockey(0);
+    v.set_pools(12, 20);
+    v.start_hand(g.hand(0), -1);
+    v.observe(1, Action::make_bid(0));
+    auto moves = analyze_moves(v, p);
+    CHECK_EQ(moves.size(), size_t(7));
+    for (const auto& m : moves) CHECK(m.ev >= -50 && m.ev <= 50);
+    View b(1);
+    b.new_game();
+    b.set_jockey(0);
+    b.set_pools(12, 20);
+    b.start_hand(g.hand(1), -1);
+    BidEval be = analyze_bid(b, p);
+    CHECK(be.walk_away >= 0 && be.walk_away <= b.max_bid(1));
+    CHECK(be.suggestion.kind == Action::Bid);
+    CHECK(be.ev_i_lead >= -50 && be.ev_i_lead <= 50 && be.ev_opp_leads >= -50 && be.ev_opp_leads <= 50);
+    const Action a = choose_action(v, p);
+    CHECK(a.kind == Action::Play);
+}
+
 // The bot must never pay a bid that empties its own pool, and must accept a bid
 // that empties the opponent's (accepting wins the game on the spot).
-static void test_bid_no_bust() {
+static void test_bid_no_bust(bool equity) {
     std::mt19937_64 rng(99);
     SearchParams p;
+    p.equity = equity;
     p.determinizations = 8;
     p.nodes_per_det = 2000;
     for (int k = 0; k < 40; ++k) {
@@ -730,6 +841,12 @@ static void test_table_both_hands() {
     CHECK(has(s.command("review 4 1000"), "\"full\":{"));
     CHECK(has(s.command("record"), "h2: 20 22 50 53 54 55 61"));
     CHECK(has(s.command("move d"), "can still play"));           // with both hands known, an impossible draw is caught
+    // Two ends showing the same number: playing on the second one keeps both games in step.
+    Session e;
+    e.command("new 2");
+    CHECK(has(e.command("hand 10 21 33 41 42 43 64 opp 66 54 22 53 30 31 11 lead 1"), "\"full\":true"));
+    for (const char* m : {"66", "64r", "54r", "d65", "65l", "53l"}) CHECK(has(e.command(std::string("move ") + m), "\"ok\":true"));
+    CHECK(has(e.command("move 43l"), "\"ok\":true"));
 }
 
 int main() {
@@ -737,7 +854,11 @@ int main() {
     test_chance_draws();
     test_notation();
     test_outcomes();
-    test_bid_no_bust();
+    test_bid_no_bust(false);
+    test_bid_no_bust(true);
+    test_met_edge();
+    test_search_exact_equity();
+    test_search_smoke_equity();
     test_view_inference();
     test_search_exact();
     test_search_smoke();

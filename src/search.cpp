@@ -6,6 +6,7 @@
 #include <thread>
 #endif
 #include <cmath>
+#include <functional>
 #include "fail.h"
 #include "met.h"
 
@@ -60,19 +61,30 @@ uint64_t Searcher::hash(const Game& g) const {
     return mix64(k1 ^ mix64(k2 ^ salt_));
 }
 
+namespace {
+constexpr double kEqScale = 10000.0;  // equity search: search units per unit of edge (100 per equity point)
+int eq_units(double edge) { return static_cast<int>(std::lround(edge * kEqScale)); }
+}  // namespace
+
 int Searcher::evaluate(const Game& g) const {
+    int cc;  // centichips, side to move
     if (p_.eval.nn) {
         int idx[kNNMaxActive];
         const int n = nn_features(g, idx);
-        return static_cast<int>(std::lround(nn_eval(*p_.eval.nn, idx, n) * 100.0f));
+        cc = static_cast<int>(std::lround(nn_eval(*p_.eval.nn, idx, n) * 100.0f));
+    } else {
+        const int p = g.to_move(), o = 1 - p;
+        const TileMask hp = g.hand(p), ho = g.hand(o);
+        cc = p_.eval.pip_weight * (pip_total(ho) - pip_total(hp)) + p_.eval.tile_weight * (tile_count(ho) - tile_count(hp));
     }
-    const int p = g.to_move(), o = 1 - p;
-    const TileMask hp = g.hand(p), ho = g.hand(o);
-    return p_.eval.pip_weight * (pip_total(ho) - pip_total(hp)) +
-           p_.eval.tile_weight * (tile_count(ho) - tile_count(hp));
+    if (!p_.equity) return cc;
+    // Equity search: the chips still to come move the pools; the next jockey is unknown.
+    const int p = g.to_move();
+    return eq_units(edge_from_chips(g.pool(p), g.pool(1 - p), cc / 100.0));
 }
 
 int Searcher::terminal(const Game& c, int p) const {
+    if (p_.equity) return eq_units(game_edge_after(c, p));
     if (c.phase() == Phase::GameOver) {
         const int w = static_cast<int>(std::lround(p_.win_value * 100));
         return c.winner() == p ? w : -w;
@@ -114,7 +126,9 @@ void Searcher::order(const Game& g, std::vector<Action>& moves, int tt_tile, int
 
 int Searcher::child_value(const Game& g, const Game& c, const Action& m, int depth, int alpha, int beta, int ply) {
     const int p = g.to_move(), o = 1 - p;
-    const int gain = 100 * ((g.pool(o) - c.pool(o)) - (g.pool(p) - c.pool(p)));
+    // Chips: values are chips won from here on, so each step adds what it scored.
+    // Equity: values are the game edge where the hand ends (absolute; pools are in the key).
+    const int gain = p_.equity ? 0 : 100 * ((g.pool(o) - c.pool(o)) - (g.pool(p) - c.pool(p)));
     if (c.phase() != Phase::Play) return gain + terminal(c, p);
     // Draws and passes are forced and do not consume depth.
     const int d = m.kind == Action::Play ? depth - 1 : depth;
@@ -278,6 +292,22 @@ double game_equity_after(const Game& c, int p) {
     return met_win(c.pool(p), c.pool(o), j);
 }
 
+double game_edge_after(const Game& c, int p, int cost_p, int cost_o) {
+    if (c.phase() == Phase::GameOver) return c.winner() == p ? 0.5 : -0.5;
+    const int o = 1 - p;
+    const int j = c.jockey() == p ? 0 : c.jockey() == o ? 1 : 2;
+    return met_edge(c.pool(p) - cost_p, c.pool(o) - cost_o, j);
+}
+
+double edge_from_chips(int pool_p, int pool_o, double chips, double pj, double oj) {
+    const double a = pool_p - std::max(0.0, -chips), b = pool_o - std::max(0.0, chips);
+    const double none = std::max(0.0, 1.0 - pj - oj);
+    double e = none * met_edge_frac(a, b, 2);
+    if (pj > 0) e += pj * met_edge_frac(a, b, 0);
+    if (oj > 0) e += oj * met_edge_frac(a, b, 1);
+    return e;
+}
+
 Outcome outcome_from_codes(const int8_t* codes, int n, int stride, const float* game) {
     double cnt[5] = {0, 0, 0, 0, 0}, g = 0;
     for (int i = 0; i < n; ++i) {
@@ -295,7 +325,7 @@ Outcome outcome_from_codes(const int8_t* codes, int n, int stride, const float* 
     return o;
 }
 
-int8_t Searcher::follow_line(Game c, int p, float* game) {
+int8_t Searcher::follow_line(Game c, int p, float* game, Game* end) {
     std::vector<Action> moves;
     moves.reserve(32);
     for (int guard = 0; guard < 256 && c.phase() == Phase::Play; ++guard) {
@@ -320,6 +350,7 @@ int8_t Searcher::follow_line(Game c, int p, float* game) {
         c.apply(pick);
     }
     if (game) *game = static_cast<float>(game_equity_after(c, p));
+    if (end) *end = c;
     return classify_hand_end(c, p);
 }
 
@@ -428,7 +459,11 @@ std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p, Search
             const double gain = (v.pool(opp) - after.pool(opp)) - (v.pool(me) - after.pool(me));
             int idx[kInfoInputs];
             const int n = info_features(after, idx);
-            const double info = gain + p.info_model->eval(idx, n);
+            // Equity search: the network's chips move the pools from here; the search's own
+            // lines say how often each side ends up jockey.
+            const double info = p.equity ? 100.0 * edge_from_chips(after.pool(me), after.pool(opp), p.info_model->eval(idx, n),
+                                                                   m.outcome.out, m.outcome.opp_out)
+                                         : gain + p.info_model->eval(idx, n);
             m.ev = (1 - p.info_weight) * m.ev + p.info_weight * info;
         }
     }
@@ -447,6 +482,10 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
     std::vector<double> theirs(D);
     std::vector<int8_t> theirs_oc(D);
     std::vector<float> theirs_ge(D);
+    // Equity bidding: where each sampled hand ends (pools, next jockey), so each price can
+    // be paid out of the pools afterwards.
+    std::vector<std::vector<Game>> mine_end(p.equity ? D : 0);
+    std::vector<Game> theirs_end(p.equity ? D : 0);
 
     SearchStats st = run_dets(p, [&](int d, Searcher& s, DetResult&) {
         std::mt19937_64 rng = det_rng(p, d);
@@ -457,10 +496,11 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         s.root_values(a, leads, mine[d]);
         mine_oc[d].resize(leads.size());
         mine_ge[d].resize(leads.size());
+        if (p.equity) mine_end[d].resize(leads.size());
         for (size_t i = 0; i < leads.size(); ++i) {
             Game c = a;
             c.apply(leads[i]);
-            mine_oc[d][i] = s.follow_line(c, me, &mine_ge[d][i]);
+            mine_oc[d][i] = s.follow_line(c, me, &mine_ge[d][i], p.equity ? &mine_end[d][i] : nullptr);
         }
         std::vector<int> vals;
         Game b = g;
@@ -471,7 +511,7 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         theirs[d] = -vals[bi] / 100.0;
         Game c = b;
         c.apply(theirs_acts[bi]);
-        theirs_oc[d] = s.follow_line(c, me, &theirs_ge[d]);
+        theirs_oc[d] = s.follow_line(c, me, &theirs_ge[d], p.equity ? &theirs_end[d] : nullptr);
     });
 
     BidEval r;
@@ -500,7 +540,16 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         r.if_i_lead = outcome_from_codes(codes.data(), D, 1, ge.data());
         r.if_opp_leads = outcome_from_codes(theirs_oc.data(), D, 1, theirs_ge.data());
     }
-    {
+    // Paying a bid that empties your pool loses the game on the spot.
+    const auto busts = [&](int who, int b) {
+        const int c = v.bid_cost(who, b);
+        return c > 0 && c >= v.pool(who);
+    };
+    // Value to me of winning the lead at bid b, and of conceding it at bid b
+    // (in chips: rest of the hand minus/plus the price; in equity: each sampled hand's end
+    // state with the price paid out of the payer's pool).
+    std::function<double(int)> win_at, concede_at;
+    if (!p.equity) {
         const double mid = (r.ev_i_lead + r.ev_opp_leads) / 2;
         double half = (r.ev_i_lead - r.ev_opp_leads) / 2 * p.bid_calibration;
         if (p.bid_model) {
@@ -511,21 +560,45 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         }
         r.ev_i_lead = mid + half;
         r.ev_opp_leads = mid - half;
+        win_at = [&, lead = r.ev_i_lead](int b) { return lead - v.bid_cost(me, b); };
+        concede_at = [&, lead = r.ev_opp_leads](int b) { return lead + v.bid_cost(opp, b); };
+    } else {
+        // Equity points (100 x edge). The lead gap at no cost is shrunk like the chip gap
+        // (PIMC overrates the lead), or set from the learned model's chips, without
+        // touching what the price itself costs.
+        const auto raw_win = [&, best_i](int b) {
+            double e = 0;
+            for (int d = 0; d < D; ++d) e += game_edge_after(mine_end[d][best_i], me, v.bid_cost(me, b), 0);
+            return 100.0 * e / D;
+        };
+        const auto raw_concede = [&](int b) {
+            double e = 0;
+            for (int d = 0; d < D; ++d) e += game_edge_after(theirs_end[d], me, 0, v.bid_cost(opp, b));
+            return 100.0 * e / D;
+        };
+        const double gap0 = raw_win(0) - raw_concede(0);
+        double target = gap0 * p.bid_calibration;
+        if (p.bid_model) {
+            int idx[kBidInputs];
+            const int n = bid_features(v.my_hand(), idx);
+            // Chips to equity at these pools: the table's slope around a one-chip swing.
+            const int a = v.pool(me), o = v.pool(opp);
+            const double per_chip = 100.0 * (met_edge(a, o - 1, 2) - met_edge(a - 1, o, 2)) / 2;
+            target = p.bid_model->eval(idx, n) * per_chip;
+        }
+        const double shift = (gap0 - target) / 2;
+        win_at = [raw_win, shift](int b) { return raw_win(b) - shift; };
+        concede_at = [raw_concede, shift](int b) { return raw_concede(b) + shift; };
+        r.ev_i_lead = win_at(0);
+        r.ev_opp_leads = concede_at(0);
     }
     r.lead_value = r.ev_i_lead - r.ev_opp_leads;
 
-    // Paying a bid that empties your pool loses the game on the spot.
-    const auto busts = [&](int who, int b) {
-        const int c = v.bid_cost(who, b);
-        return c > 0 && c >= v.pool(who);
-    };
     // Highest bid b where winning at b is still at least as good as conceding at b-1.
     // Never bid an amount that would bust me, and never outbid a bid that would bust them.
     for (int b = 1; b <= v.max_bid(me); ++b) {
         if (busts(me, b) || (b > 1 && busts(opp, b - 1))) break;
-        const double win_at_b = r.ev_i_lead - v.bid_cost(me, b);
-        const double concede_prev = r.ev_opp_leads + v.bid_cost(opp, b - 1);
-        if (win_at_b >= concede_prev) r.walk_away = b;
+        if (win_at(b) >= concede_at(b - 1)) r.walk_away = b;
         else break;
     }
 

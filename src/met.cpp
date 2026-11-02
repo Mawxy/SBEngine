@@ -25,6 +25,23 @@ double met_win(int a, int b, int j) {
     return 1.0 / (1.0 + std::exp(-edge / 7.0));
 }
 
+double met_win_frac(double a, double b, int j) {
+    const double fa = std::floor(a), fb = std::floor(b);
+    const double ta = a - fa, tb = b - fb;
+    const int ia = static_cast<int>(fa), ib = static_cast<int>(fb);
+    const double p00 = met_win(ia, ib, j), p10 = met_win(ia + 1, ib, j);
+    const double p01 = met_win(ia, ib + 1, j), p11 = met_win(ia + 1, ib + 1, j);
+    return (1 - ta) * (1 - tb) * p00 + ta * (1 - tb) * p10 + (1 - ta) * tb * p01 + ta * tb * p11;
+}
+
+namespace {
+int flip_jockey(int j) { return j == 0 ? 1 : j == 1 ? 0 : 2; }
+}  // namespace
+
+double met_edge(int a, int b, int j) { return (met_win(a, b, j) - met_win(b, a, flip_jockey(j))) / 2; }
+
+double met_edge_frac(double a, double b, int j) { return (met_win_frac(a, b, j) - met_win_frac(b, a, flip_jockey(j))) / 2; }
+
 bool met_load(MetTable& t, const std::string& path) {
     std::ifstream in(path);
     if (!in) return false;

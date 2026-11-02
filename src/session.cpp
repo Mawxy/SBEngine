@@ -700,11 +700,7 @@ std::string Session::exec_move(const std::string& code) {
         hands_.back().moves.push_back(HistMove{who + 1, move_code(before, diag_, a, shown, hint), pts, move_code(before, diag_, ca)});
     }
     if (a.kind == Action::Play) diag_.play(before, a.tile, a.target, hint);
-    if (full_ok_) {
-        Action fa = a;
-        if (a.kind == Action::Play) fa.target = static_cast<int8_t>(ct);
-        full_.apply(fa);
-    }
+    if (full_ok_) full_.apply(a);  // same arm as my view (equal arms are one choice to the engine, not to the table)
     if (opp_view_ok_) bot_view_.observe(who, a, who != me_ ? opp_drawn : -1);
     view_.observe(who, a, drawn);
     // With both hands known the full game settles the hand itself (domino payout, blocks).
