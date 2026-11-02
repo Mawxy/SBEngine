@@ -4,6 +4,7 @@
 //   sbequity [--hands 40000] [--threads N] [--dets 16] [--nodes 4000] [--models DIR]
 //            [--dir equity] [--seed 1] [--hours 0]
 //   sbequity --build-only [--dir equity]
+//   sbequity --bootstrap 200 [--dir equity] [--threads N]
 //
 // 1. Plays hands at 30-30 with a random starting state (Seat 1 jockey, Seat 2 jockey, or
 //    nobody, which means a forced lead), bidding included, and records what each seat
@@ -15,6 +16,8 @@
 //    state (my pool, opponent pool, jockey) always moves toward 0 except in hands where
 //    nobody pays, which are handled by iteration. A payment that empties a pool loses;
 //    if both pools would empty in the same hand, it counts as a coin flip.
+// --bootstrap N: resamples hands.csv N times, rebuilds the table from each resample and
+//    writes <dir>/BOOTSTRAP.md: how much each cell moves from sampling noise alone.
 // 3. Writes <dir>/met.txt (copy it next to the app, into the models folder, to use it),
 //    <dir>/met_table.cpp (the built-in table, for src/), and <dir>/REPORT.md.
 
@@ -247,6 +250,86 @@ void build(const fs::path& dir) {
     std::printf("built met.txt, met_table.cpp, REPORT.md from %zu hands\n", rows.size());
 }
 
+// Sampling noise in the table: rebuild it from resampled hands (with replacement).
+void bootstrap(const fs::path& dir, int samples, int threads) {
+    const std::vector<HandRow> rows = read_rows(dir / "hands.csv");
+    if (rows.empty()) {
+        std::printf("no hands in %s\n", (dir / "hands.csv").string().c_str());
+        return;
+    }
+    int counts[3];
+    const MetTable base = solve(rows, counts);
+    std::vector<double> sum(sizeof(MetTable) / sizeof(float), 0.0), sumsq(sum.size(), 0.0);
+    std::mutex mu;
+    std::atomic<int> next{0};
+    std::printf("bootstrap: %d resamples of %zu hands on %d threads\n", samples, rows.size(), threads);
+    std::fflush(stdout);
+    std::vector<std::thread> ts;
+    for (int t = 0; t < threads; ++t)
+        ts.emplace_back([&] {
+            for (;;) {
+                const int k = next++;
+                if (k >= samples) return;
+                std::mt19937_64 rng(0xB0075ull * 1000003ull + static_cast<uint64_t>(k));
+                std::uniform_int_distribution<size_t> pick(0, rows.size() - 1);
+                std::vector<HandRow> rs(rows.size());
+                for (auto& r : rs) r = rows[pick(rng)];
+                int c[3];
+                const MetTable t = solve(rs, c);
+                const float* f = &t.p[0][0][0];
+                std::lock_guard<std::mutex> lk(mu);
+                for (size_t i = 0; i < sum.size(); ++i) {
+                    sum[i] += f[i];
+                    sumsq[i] += static_cast<double>(f[i]) * f[i];
+                }
+                if ((k + 1) % 20 == 0) {
+                    std::printf("%d / %d\n", k + 1, samples);
+                    std::fflush(stdout);
+                }
+            }
+        });
+    for (auto& th : ts) th.join();
+    const auto sd = [&](int a, int b, int j) {
+        const size_t i = (static_cast<size_t>(a) * (kMetPool + 1) + b) * 3 + j;
+        const double m = sum[i] / samples;
+        return 100.0 * std::sqrt(std::max(0.0, sumsq[i] / samples - m * m));
+    };
+    // Summary over every cell.
+    std::vector<std::tuple<double, int, int, int>> all;
+    for (int a = 1; a <= kMetPool; ++a)
+        for (int b = 1; b <= kMetPool; ++b)
+            for (int j = 0; j < 3; ++j) all.push_back({sd(a, b, j), a, b, j});
+    std::sort(all.begin(), all.end());
+    const double median = std::get<0>(all[all.size() / 2]), p90 = std::get<0>(all[all.size() * 9 / 10]);
+    const char* jn[] = {"me jockey", "opponent jockey", "nobody"};
+    std::ofstream o(dir / "BOOTSTRAP.md");
+    o << "# Match equity table: sampling noise\n\n"
+      << "The table was rebuilt from " << samples << " resamples of the " << rows.size()
+      << " hands in hands.csv. Each number is how much a cell's win % moves between resamples (one standard "
+         "deviation, in percentage points). About 95% of the time the true value under the same self-play is within "
+         "2 of these of the table.\n\n"
+      << "This only measures noise from having a limited number of hands. It does not test whether hands at 30-30 "
+         "represent hands at other scores; the calibration check in a sweep's REPORT.md does that.\n\n"
+      << "All cells: median " << f2(median, "%.2f") << ", 90th percentile " << f2(p90, "%.2f") << ", largest "
+      << f2(std::get<0>(all.back()), "%.2f") << " (" << std::get<1>(all.back()) << "-" << std::get<2>(all.back()) << ", "
+      << jn[std::get<3>(all.back())] << ").\n";
+    const int cols[] = {30, 25, 20, 15, 10, 5, 3, 1};
+    for (int j : {2, 0}) {
+        o << "\n## " << (j == 2 ? "Nobody jockey (forced lead)" : "Me jockey") << "\nRows: my pool. Columns: opponent's pool. "
+          << "Table win % with its noise.\n\n|  |";
+        for (int b : cols) o << " " << b << " |";
+        o << "\n|---|";
+        for (int i = 0; i < 8; ++i) o << "---|";
+        o << "\n";
+        for (int a : cols) {
+            o << "| **" << a << "** |";
+            for (int b : cols) o << " " << f2(100 * base.p[a][b][j], "%.0f") << " ± " << f2(sd(a, b, j), "%.1f") << " |";
+            o << "\n";
+        }
+    }
+    std::printf("wrote %s\n", (dir / "BOOTSTRAP.md").string().c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -262,6 +345,12 @@ int main(int argc, char** argv) {
     fs::create_directories(dir);
     if (build_only) {
         build(dir);
+        return 0;
+    }
+    if (a.count("bootstrap")) {
+        const int hw0 = static_cast<int>(std::thread::hardware_concurrency());
+        bootstrap(dir, std::max(2, std::atoi(a["bootstrap"].c_str())),
+                  std::max(1, std::atoi(get("threads", std::to_string(std::max(1, hw0 - 1))).c_str())));
         return 0;
     }
     if (a.count("models")) std::printf("Engine models: %s\n", load_models_from(a["models"]).c_str());

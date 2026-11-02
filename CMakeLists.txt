@@ -41,5 +41,8 @@ target_link_libraries(sbtrain sbcore Threads::Threads)
 target_compile_definitions(sbtrain PRIVATE SB_TRAIN_THREADS)
 
 # Match equity table: self-play hands -> P(win the game) from any score.
+add_executable(sbcheck tools/sbcheck.cpp)
+target_link_libraries(sbcheck sbcore Threads::Threads)
+
 add_executable(sbequity tools/sbequity.cpp)
 target_link_libraries(sbequity sbcore Threads::Threads)

@@ -18,6 +18,8 @@
 // --hours      stop after this long (0 = run until every value has --pairs pairs)
 //
 // Results: <dir>/results.csv (one line per pair) and <dir>/REPORT.md (rewritten as it goes).
+// <dir>/hands.csv logs the start of every hand (pools, jockey, who won the game) so the
+// report can check the match equity table's predictions against real outcomes.
 // Stop any time; run the same command again to resume.
 
 #include <algorithm>
@@ -36,6 +38,7 @@
 #include <thread>
 #include <vector>
 
+#include "../src/met.h"
 #include "../src/search.h"
 
 namespace fs = std::filesystem;
@@ -50,8 +53,16 @@ struct GameResult {
     int hands = 0;
 };
 
-// One full game to 0 chips, bidding included.
-GameResult play_game(uint64_t deal_seed, const SearchParams* players, std::mt19937_64& rng) {
+// The state at the start of one hand.
+struct HandStart {
+    int hand = 0;
+    int pool[2] = {0, 0};
+    int jockey = -1;  // seat, -1 = nobody (forced lead)
+};
+
+// One full game to 0 chips, bidding included. `log` (optional) gets every hand's start.
+GameResult play_game(uint64_t deal_seed, const SearchParams* players, std::mt19937_64& rng,
+                     std::vector<HandStart>* log = nullptr) {
     std::mt19937_64 deal_rng(deal_seed);
     Game g;
     g.new_game(deal_rng);
@@ -61,10 +72,12 @@ GameResult play_game(uint64_t deal_seed, const SearchParams* players, std::mt199
         v[q].start_hand(g.hand(q), g.to_move());
     }
     int hands = 1, guard = 0;
+    if (log) log->push_back({1, {g.pool(0), g.pool(1)}, g.jockey()});
     while (g.phase() != Phase::GameOver && ++guard < 20000) {
         if (g.phase() == Phase::HandOver) {
             g.next_hand(deal_rng);
             ++hands;
+            if (log) log->push_back({hands, {g.pool(0), g.pool(1)}, g.jockey()});
             for (int q = 0; q < 2; ++q) {
                 v[q].set_jockey(g.jockey());
                 v[q].set_pools(g.pool(0), g.pool(1));
@@ -96,6 +109,13 @@ struct Row {
     int hands = 0;
 };
 
+// One logged hand start, with the game's winner.
+struct HandRow {
+    int value_idx = 0, pair = 0, game = 0;  // game 1: candidate is seat 0; game 2: seat 1
+    HandStart h;
+    int winner = -1;
+};
+
 struct Stats {
     int pairs = 0, wins = 0, hands = 0;
     double margin = 0, pair_score_sq = 0;
@@ -105,6 +125,84 @@ std::string fmt(const char* f, double x) {
     char b[64];
     std::snprintf(b, sizeof b, f, x);
     return b;
+}
+
+// Clustered mean of (outcome - prediction): hands of one game are correlated, so the
+// standard error is computed over games, not hands.
+struct Resid {
+    std::map<int64_t, std::pair<double, int>> by_game;  // game key -> (sum of residuals, hands)
+    double pred = 0, actual = 0;
+    int n = 0;
+    void add(int64_t game, double p, double y) {
+        auto& c = by_game[game];
+        c.first += y - p;
+        ++c.second;
+        pred += p;
+        actual += y;
+        ++n;
+    }
+    double diff() const { return n ? (actual - pred) / n : 0; }
+    double se() const {
+        if (n == 0) return 0;
+        const double m = diff();
+        double v = 0;
+        for (auto& [k, c] : by_game) {
+            const double d = c.first - m * c.second;
+            v += d * d;
+        }
+        return std::sqrt(v) / n;
+    }
+};
+
+// Calibration of the match equity table: predicted P(win the game) at the start of each
+// hand against who actually won. Seen from the side the table favors.
+std::string calibration_section(const std::vector<HandRow>& hands, int nvalues) {
+    if (hands.empty()) return "";
+    const double edges[] = {0.5, 0.55, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0001};
+    constexpr int kBins = 7;
+    Resid bins[kBins], jock[3], stage[3], all;
+    for (const HandRow& r : hands) {
+        const int jr = r.h.jockey < 0 ? 2 : r.h.jockey == 0 ? 0 : 1;  // seat 0's view
+        double p = met_win(r.h.pool[0], r.h.pool[1], jr);
+        double y = r.winner == 0 ? 1 : 0;
+        int jf = jr;  // jockey from the favored side's view
+        if (p < 0.5) {
+            p = 1 - p;
+            y = 1 - y;
+            jf = jr == 2 ? 2 : 1 - jr;
+        }
+        const int64_t key = (static_cast<int64_t>(r.value_idx) * 10'000'000 + r.pair) * 2 + r.game;
+        int b = 0;
+        while (b + 1 < kBins && p >= edges[b + 1]) ++b;
+        bins[b].add(key, p, y);
+        jock[jf].add(key, p, y);
+        const int lo = std::min(r.h.pool[0], r.h.pool[1]);
+        stage[lo >= 20 ? 0 : lo >= 10 ? 1 : 2].add(key, p, y);
+        all.add(key, p, y);
+    }
+    const auto row = [](const std::string& label, const Resid& r) {
+        if (r.n == 0) return "| " + label + " | 0 | | | | |\n";
+        const double d = r.diff(), se = r.se();
+        return "| " + label + " | " + std::to_string(r.n) + " | " + fmt("%.1f", 100 * r.pred / r.n) + " | " +
+               fmt("%.1f", 100 * r.actual / r.n) + " | " + fmt("%+.1f", 100 * d) + " | " + fmt("%+.1f", 100 * (d - 1.96 * se)) +
+               " to " + fmt("%+.1f", 100 * (d + 1.96 * se)) + " |\n";
+    };
+    const char* head = "hands | predicted win % | actual win % | actual - predicted | 95% range |\n|---|---|---|---|---|---|\n";
+    std::ostringstream o;
+    o << "\n## Match equity table check\n\n"
+      << "At the start of every hand the table predicts each side's chance of winning the game. These tables compare that "
+         "with who actually won, seen from the side the table favors. A 95% range that excludes 0 means the table "
+         "misprices those states. Hands from the same game are correlated, so ranges are computed over games.\n\n";
+    if (nvalues > 1) o << "All tested values are pooled.\n\n";
+    o << "### By predicted chance\n\n| predicted | " << head;
+    for (int b = 0; b < kBins; ++b)
+        o << row(fmt("%.0f", 100 * edges[b]) + "-" + fmt("%.0f", std::min(100.0, 100 * edges[b + 1])) + "%", bins[b]);
+    o << row("all", all);
+    o << "\n### By jockey\n\n| jockey | " << head;
+    o << row("favored side", jock[0]) << row("other side", jock[1]) << row("nobody (forced lead)", jock[2]);
+    o << "\n### By stage (smaller pool)\n\n| smaller pool | " << head;
+    o << row("20 or more", stage[0]) << row("10 to 19", stage[1]) << row("under 10", stage[2]);
+    return o.str();
 }
 
 void set_param(SearchParams& p, const std::string& name, double x) {
@@ -189,9 +287,32 @@ int main(int argc, char** argv) {
             out << "# " << settings << "\nvalue,pair,cand_wins,cand_margin,hands\n";
         }
     }
+    // Hand log (resume: keep rows of finished pairs, once each).
+    const std::string hands_csv = dir + "/hands.csv";
+    std::vector<HandRow> hand_rows;
+    {
+        std::ifstream in(hands_csv);
+        std::set<std::tuple<int, int, int, int>> seen;
+        for (std::string line; std::getline(in, line);) {
+            if (line.empty() || line[0] == 'v') continue;
+            double val;
+            HandRow r;
+            if (std::sscanf(line.c_str(), "%lf,%d,%d,%d,%d,%d,%d,%d", &val, &r.pair, &r.game, &r.h.hand, &r.h.pool[0], &r.h.pool[1],
+                            &r.h.jockey, &r.winner) != 8)
+                continue;
+            r.value_idx = -1;
+            for (size_t i = 0; i < values.size(); ++i)
+                if (std::fabs(values[i] - val) < 1e-9) r.value_idx = static_cast<int>(i);
+            if (r.value_idx < 0 || !done.count({r.value_idx, r.pair})) continue;
+            if (!seen.insert({r.value_idx, r.pair, r.game, r.h.hand}).second) continue;
+            hand_rows.push_back(r);
+        }
+        if (!std::ifstream(hands_csv).good()) std::ofstream(hands_csv) << "value,pair,game,hand,pool1,pool2,jockey,winner\n";
+    }
 
     std::mutex mu;
     std::ofstream out(csv, std::ios::app);
+    std::ofstream hout(hands_csv, std::ios::app);
     const auto t0 = Clock::now();
     const auto deadline = hours > 0 ? t0 + std::chrono::seconds(static_cast<long long>(hours * 3600)) : Clock::time_point::max();
     const long long total = static_cast<long long>(values.size()) * pairs;
@@ -231,6 +352,7 @@ int main(int argc, char** argv) {
         }
         const double el = std::chrono::duration<double>(Clock::now() - t0).count();
         o << "\nWin % is the tested value's share of games won. A 95% range entirely above 50 means it beats the baseline.\n";
+        o << calibration_section(hand_rows, static_cast<int>(values.size()));
         o << "\n" << rows.size() << " of " << total << " pairs done. " << (final_report ? "Finished" : "Running") << ", "
           << fmt("%.1f", el / 3600) << " h this session.\n";
         std::ofstream rep(dir + "/REPORT.md");
@@ -269,8 +391,9 @@ int main(int argc, char** argv) {
                 set_param(base, param, baseline);
                 const uint64_t deal_seed = seed * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(pair) * 2654435761ULL + 1;
                 const SearchParams g1[2] = {cand, base}, g2[2] = {base, cand};
-                const GameResult r1 = play_game(deal_seed, g1, rng);
-                const GameResult r2 = play_game(deal_seed, g2, rng);
+                std::vector<HandStart> log1, log2;
+                const GameResult r1 = play_game(deal_seed, g1, rng, &log1);
+                const GameResult r2 = play_game(deal_seed, g2, rng, &log2);
                 Row row;
                 row.value_idx = vi;
                 row.pair = pair;
@@ -278,6 +401,15 @@ int main(int argc, char** argv) {
                 row.cand_margin = r1.margin - r2.margin;
                 row.hands = r1.hands + r2.hands;
                 std::lock_guard<std::mutex> lk(mu);
+                // Hands first: on resume they only count once the pair's result line exists.
+                for (int gi = 0; gi < 2; ++gi)
+                    for (const HandStart& h : gi == 0 ? log1 : log2) {
+                        const int win = gi == 0 ? r1.winner : r2.winner;
+                        hand_rows.push_back({vi, pair, gi + 1, h, win});
+                        hout << fmt("%g", values[vi]) << ',' << pair << ',' << gi + 1 << ',' << h.hand << ',' << h.pool[0] << ','
+                             << h.pool[1] << ',' << h.jockey << ',' << win << '\n';
+                    }
+                hout.flush();
                 rows.push_back(row);
                 done.insert({vi, pair});
                 out << fmt("%g", values[vi]) << ',' << pair << ',' << row.cand_wins << ',' << row.cand_margin << ',' << row.hands << '\n';
