@@ -15,6 +15,7 @@
 // --bidding    calibrated (default): bids come from the search, so jockey_value affects them.
 //              learned: the trained bidding model, which ignores jockey_value in bidding.
 // --models     folder with eval.bin / bid.bin / info.bin; omit for the untrained engine
+// --met        match equity table file (from sbtable) for equity play and the table check
 // --hours      stop after this long (0 = run until every value has --pairs pairs)
 //
 // Results: <dir>/results.csv (one line per pair) and <dir>/REPORT.md (rewritten as it goes).
@@ -249,7 +250,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const std::string models_line = models_dir.empty() ? "none (untrained)" : load_models_from(models_dir);
+    std::string models_line = models_dir.empty() ? "none (untrained)" : load_models_from(models_dir);
+    if (a.count("met")) {  // --met FILE: a match equity table from sbtable
+        static MetTable met_t;
+        if (!met_load(met_t, a["met"])) {
+            std::fprintf(stderr, "could not read match equity table %s\n", a["met"].c_str());
+            return 1;
+        }
+        met_active() = &met_t;
+        models_line += ", table " + a["met"];
+    }
     fs::create_directories(dir);
     const std::string csv = dir + "/results.csv";
 

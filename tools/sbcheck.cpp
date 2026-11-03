@@ -2,11 +2,11 @@
 //
 //   sbcheck rollout  [--states 30-30-n,10-10-me,...] [--games 2000] [--engine equity|chips]
 //                    [--dets 32] [--nodes 20000] [--models DIR] [--bidding learned|calibrated]
-//                    [--dir check-rollout] [--threads N] [--hours 0] [--seed 1]
+//                    [--dir check-rollout] [--threads N] [--hours 0] [--seed 1] [--met FILE]
 //   sbcheck disagree [--games 1000] [--rollouts 8] [--dets 32] [--nodes 20000]
 //                    [--cont equity|chips] [--cont-dets D] [--cont-nodes N] [--models DIR]
 //                    [--bidding learned|calibrated] [--dir check-disagree] [--threads N]
-//                    [--hours 0] [--seed 1]
+//                    [--hours 0] [--seed 1] [--met FILE]
 //
 // rollout: does the match equity table give the right win chances? Plays full games from
 //   chosen states (my pool - opponent's pool - jockey, jockey = me, opp or n for nobody) with
@@ -22,6 +22,7 @@
 //   the hand (match equity table, or 1/0 if the game ended). Also reports the chips each
 //   choice nets over the rest of the hand.
 //
+// --met FILE uses that match equity table (from sbtable) for play and for the comparison.
 // Both modes write results.csv (resumable: run the same command again to continue) and
 // REPORT.md in --dir. Stop any time.
 
@@ -44,101 +45,14 @@
 
 #include "../src/met.h"
 #include "../src/search.h"
+#include "playtable.h"
 
 namespace fs = std::filesystem;
 using namespace sb;
 using Clock = std::chrono::steady_clock;
+using namespace sb::tools;
 
 namespace {
-
-std::string fmt(const char* f, double x) {
-    char b[64];
-    std::snprintf(b, sizeof b, f, x);
-    return b;
-}
-
-uint64_t mix(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
-}
-
-// Referee game plus both players' views, kept in step.
-struct Table {
-    Game g;
-    View v[2] = {View(0), View(1)};
-
-    void start_views() {
-        for (int q = 0; q < 2; ++q) {
-            v[q].set_jockey(g.jockey());
-            v[q].set_pools(g.pool(0), g.pool(1));
-            v[q].start_hand(g.hand(q), g.to_move());
-        }
-    }
-    // New game, optionally from given pools and jockey (seat, -1 nobody).
-    void start(std::mt19937_64& deal_rng, int pool0 = 30, int pool1 = 30, int jockey = -1) {
-        g = Game();
-        for (int q = 0; q < 2; ++q) v[q].new_game();
-        if (pool0 == 30 && pool1 == 30 && jockey < 0) {
-            g.new_game(deal_rng);
-        } else {
-            g.set_pools(pool0, pool1);
-            g.set_jockey(jockey);
-            std::array<int8_t, kNumTiles> order;
-            std::iota(order.begin(), order.end(), int8_t{0});
-            portable_shuffle(order.data(), kNumTiles, deal_rng);
-            g.deal(order);
-        }
-        start_views();
-    }
-    bool in_hand() const { return g.phase() == Phase::Play || g.phase() == Phase::Bidding; }
-    void act(const Action& a) {
-        const int w = g.to_move();
-        g.apply(a);
-        for (int k = 0; k < 2; ++k) v[k].observe(w, a, (k == w && a.kind == Action::Draw) ? g.last_drawn() : -1);
-        if (!in_hand())
-            for (int k = 0; k < 2; ++k) {
-                if (v[k].phase() == Phase::Play || v[k].phase() == Phase::Bidding) v[k].end_hand(g.last_hand_end(), g.jockey());
-                v[k].set_jockey(g.jockey());
-                v[k].set_pools(g.pool(0), g.pool(1));
-            }
-    }
-    void next_hand(std::mt19937_64& deal_rng) {
-        g.next_hand(deal_rng);
-        start_views();
-    }
-};
-
-Action decide(const Table& t, const SearchParams& base, uint64_t seed) {
-    SearchParams p = base;
-    p.seed = seed;
-    return choose_action(t.v[t.g.to_move()], p);
-}
-
-SearchParams make_params(int dets, long long nodes, bool equity, bool learned) {
-    SearchParams p;
-    p.determinizations = dets;
-    p.nodes_per_det = nodes;
-    p.equity = equity;
-    if (!learned) p.bid_model = nullptr;
-    return p;
-}
-
-// Writes the settings line on a new results file; refuses a file from other settings.
-bool open_results(const std::string& csv, const std::string& settings, const std::string& header) {
-    std::ifstream in(csv);
-    std::string line;
-    if (std::getline(in, line)) {
-        if (line != "# " + settings) {
-            std::fprintf(stderr, "%s holds results from different settings:\n  %s\nUse another --dir.\n", csv.c_str(), line.c_str());
-            return false;
-        }
-        return true;
-    }
-    std::ofstream(csv) << "# " << settings << "\n" << header << "\n";
-    return true;
-}
 
 // ---------------------------------------------------------------- rollout
 
@@ -189,7 +103,7 @@ int run_rollout(std::map<std::string, std::string>& a) {
     const int threads = std::max(1, std::atoi(get("threads", std::to_string(std::max(1, hw - 1))).c_str()));
     const uint64_t seed = std::strtoull(get("seed", "1").c_str(), nullptr, 10);
 
-    const std::string models_line = models_dir.empty() ? "none (untrained)" : load_models_from(models_dir);
+    const std::string models_line = (models_dir.empty() ? "none (untrained)" : load_models_from(models_dir)) + load_met_arg(a);
     fs::create_directories(dir);
     const std::string csv = dir + "/results.csv";
     const std::string settings = std::string("rollout, engine ") + (equity ? "equity" : "chips") + ", " + std::to_string(dets) + "x" +
@@ -353,7 +267,7 @@ int run_disagree(std::map<std::string, std::string>& a) {
     const int threads = std::max(1, std::atoi(get("threads", std::to_string(std::max(1, hw - 1))).c_str()));
     const uint64_t seed = std::strtoull(get("seed", "1").c_str(), nullptr, 10);
 
-    const std::string models_line = models_dir.empty() ? "none (untrained)" : load_models_from(models_dir);
+    const std::string models_line = (models_dir.empty() ? "none (untrained)" : load_models_from(models_dir)) + load_met_arg(a);
     fs::create_directories(dir);
     const std::string csv = dir + "/results.csv", gcsv = dir + "/games.csv";
     const std::string settings = "disagree, " + std::to_string(dets) + "x" + std::to_string(nodes) + ", " + std::to_string(K) +

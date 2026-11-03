@@ -6,6 +6,7 @@
 #   -> desktop/sbtrain.exe         (unattended training)
 #   -> desktop/sbsweep.exe         (settings tested by games won, with the equity table check)
 #   -> desktop/sbcheck.exe         (equity table rollouts, chip vs equity disagreements)
+#   -> desktop/sbtable.exe         (match equity table from hands at every score)
 set -e
 cd "$(dirname "$0")/.."
 ENGINE="src/layout.cpp src/game.cpp src/view.cpp src/search.cpp src/session.cpp src/nnue.cpp src/nnue_weights.cpp src/models.cpp src/met.cpp src/met_table.cpp"
@@ -16,10 +17,10 @@ python3 -m ziglang c++ -target x86_64-windows-gnu -std=c++20 -O2 -DSB_THREADS -D
 python3 -m ziglang c++ -target x86_64-windows-gnu -std=c++20 -O2 -DSB_TRAIN_THREADS -DNDEBUG -Isrc \
   $ENGINE src/mlp.cpp tools/sbtrain.cpp \
   -o desktop/sbtrain.exe
-for t in sbsweep sbcheck; do
+for t in sbsweep sbcheck sbtable; do
   python3 -m ziglang c++ -target x86_64-windows-gnu -std=c++20 -O2 -DSB_TRAIN_THREADS -DNDEBUG -Isrc \
     $ENGINE src/mlp.cpp tools/$t.cpp \
     -o desktop/$t.exe
 done
 rm -f desktop/*.pdb desktop/*.lib *.pdb *.lib
-echo "built desktop/SpectacularBid.exe, sbtrain.exe, sbsweep.exe and sbcheck.exe"
+echo "built desktop/SpectacularBid.exe, sbtrain.exe, sbsweep.exe, sbcheck.exe and sbtable.exe"
