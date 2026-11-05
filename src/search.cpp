@@ -325,7 +325,7 @@ Outcome outcome_from_codes(const int8_t* codes, int n, int stride, const float* 
     return o;
 }
 
-int8_t Searcher::follow_line(Game c, int p, float* game, Game* end) {
+int8_t Searcher::follow_line(Game c, int p, float* game, Game* end, std::vector<std::pair<int8_t, int8_t>>* pays) {
     std::vector<Action> moves;
     moves.reserve(32);
     for (int guard = 0; guard < 256 && c.phase() == Phase::Play; ++guard) {
@@ -347,7 +347,12 @@ int8_t Searcher::follow_line(Game c, int p, float* game, Game* end) {
                 pick = moves[0];
             }
         }
+        const int q0 = c.pool(0), q1 = c.pool(1);
         c.apply(pick);
+        if (pays) {
+            if (c.pool(0) < q0) pays->push_back({int8_t{0}, static_cast<int8_t>(q0 - c.pool(0))});
+            if (c.pool(1) < q1) pays->push_back({int8_t{1}, static_cast<int8_t>(q1 - c.pool(1))});
+        }
     }
     if (game) *game = static_cast<float>(game_equity_after(c, p));
     if (end) *end = c;
@@ -486,6 +491,15 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
     // be paid out of the pools afterwards.
     std::vector<std::vector<Game>> mine_end(p.equity ? D : 0);
     std::vector<Game> theirs_end(p.equity ? D : 0);
+    // ...and every payment in each line, in order, so a price paid before the hand can be
+    // replayed: whoever runs out first loses, as in the game.
+    using Pays = std::vector<std::pair<int8_t, int8_t>>;
+    std::vector<std::vector<Pays>> mine_pays(p.equity ? D : 0);
+    std::vector<Pays> theirs_pays(p.equity ? D : 0);
+    const auto lead_pays = [](const Game& before, const Game& after, Pays& out) {
+        for (int s = 0; s < 2; ++s)
+            if (after.pool(s) < before.pool(s)) out.push_back({static_cast<int8_t>(s), static_cast<int8_t>(before.pool(s) - after.pool(s))});
+    };
 
     SearchStats st = run_dets(p, [&](int d, Searcher& s, DetResult&) {
         std::mt19937_64 rng = det_rng(p, d);
@@ -496,11 +510,16 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         s.root_values(a, leads, mine[d]);
         mine_oc[d].resize(leads.size());
         mine_ge[d].resize(leads.size());
-        if (p.equity) mine_end[d].resize(leads.size());
+        if (p.equity) {
+            mine_end[d].resize(leads.size());
+            mine_pays[d].resize(leads.size());
+        }
         for (size_t i = 0; i < leads.size(); ++i) {
             Game c = a;
             c.apply(leads[i]);
-            mine_oc[d][i] = s.follow_line(c, me, &mine_ge[d][i], p.equity ? &mine_end[d][i] : nullptr);
+            if (p.equity) lead_pays(a, c, mine_pays[d][i]);
+            mine_oc[d][i] = s.follow_line(c, me, &mine_ge[d][i], p.equity ? &mine_end[d][i] : nullptr,
+                                          p.equity ? &mine_pays[d][i] : nullptr);
         }
         std::vector<int> vals;
         Game b = g;
@@ -511,7 +530,9 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         theirs[d] = -vals[bi] / 100.0;
         Game c = b;
         c.apply(theirs_acts[bi]);
-        theirs_oc[d] = s.follow_line(c, me, &theirs_ge[d], p.equity ? &theirs_end[d] : nullptr);
+        if (p.equity) lead_pays(b, c, theirs_pays[d]);
+        theirs_oc[d] = s.follow_line(c, me, &theirs_ge[d], p.equity ? &theirs_end[d] : nullptr,
+                                     p.equity ? &theirs_pays[d] : nullptr);
     });
 
     BidEval r;
@@ -566,14 +587,29 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         // Equity points (100 x edge). The lead gap at no cost is shrunk like the chip gap
         // (PIMC overrates the lead), or set from the learned model's chips, without
         // touching what the price itself costs.
-        const auto raw_win = [&, best_i](int b) {
+        // The price comes out of the payer's pool before the hand, so replay the line's payments
+        // from the reduced pools: a price that leaves a side short makes it run out sooner.
+        const auto priced = [&](const Game& end, const Pays& pays, int cost_me, int cost_opp) {
+            int pm = v.pool(me) - cost_me, po = v.pool(opp) - cost_opp;
+            for (auto [seat, c] : pays) {
+                (seat == me ? pm : po) -= c;
+                if (pm <= 0 && po <= 0) return 0.0;
+                if (pm <= 0) return -0.5;
+                if (po <= 0) return 0.5;
+            }
+            if (end.phase() == Phase::GameOver) return end.winner() == me ? 0.5 : -0.5;
+            const int j = end.jockey() == me ? 0 : end.jockey() == opp ? 1 : 2;
+            return met_edge(pm, po, j);
+        };
+        // (The pricing lambdas outlive this block inside win_at / concede_at: capture priced by value.)
+        const auto raw_win = [&, best_i, priced](int b) {
             double e = 0;
-            for (int d = 0; d < D; ++d) e += game_edge_after(mine_end[d][best_i], me, v.bid_cost(me, b), 0);
+            for (int d = 0; d < D; ++d) e += priced(mine_end[d][best_i], mine_pays[d][best_i], v.bid_cost(me, b), 0);
             return 100.0 * e / D;
         };
-        const auto raw_concede = [&](int b) {
+        const auto raw_concede = [&, priced](int b) {
             double e = 0;
-            for (int d = 0; d < D; ++d) e += game_edge_after(theirs_end[d], me, 0, v.bid_cost(opp, b));
+            for (int d = 0; d < D; ++d) e += priced(theirs_end[d], theirs_pays[d], 0, v.bid_cost(opp, b));
             return 100.0 * e / D;
         };
         const double gap0 = raw_win(0) - raw_concede(0);

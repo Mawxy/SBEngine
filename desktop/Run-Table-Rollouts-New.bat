@@ -8,10 +8,10 @@ set MODELS=
 if exist training\promoted\info.bin set MODELS=training\promoted
 if exist training2\promoted\info.bin set MODELS=training2\promoted
 if "%MODELS%"=="" (echo No trained models found in training\promoted or training2\promoted next to this file. & pause & exit /b 1)
-rem Newest equity table: table3 (late-game hands) if built, else table2.
+rem Newest equity table: table4 (fixed bidding) if built, else table2.
 set TNAME=
 if exist table2\met.txt set TNAME=table2
-if exist table3\met.txt set TNAME=table3
+if exist table4\met.txt set TNAME=table4
 if "%TNAME%"=="" (echo No equity table found. Run Build-Table.bat first. & pause & exit /b 1)
 echo Using %TNAME%\met.txt
 sbcheck.exe rollout --games 1000 --engine equity --dets 64 --nodes 20000 --bidding learned --models %MODELS% --met %TNAME%\met.txt --dir check-rollout-%TNAME%

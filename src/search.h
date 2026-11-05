@@ -141,7 +141,10 @@ public:
     // (a child of that position) to the end of the hand and classify it for player p.
     // Uses the transposition table's moves where it has them, then greedy play.
     // `end` (optional) receives the finished hand's state.
-    int8_t follow_line(Game after, int p, float* game = nullptr, Game* end = nullptr);
+    // Plays the best line to the end of the hand. `pays` (optional) gets every payment on the
+    // way, in order: (seat that paid, chips).
+    int8_t follow_line(Game after, int p, float* game = nullptr, Game* end = nullptr,
+                       std::vector<std::pair<int8_t, int8_t>>* pays = nullptr);
 
     int64_t nodes() const { return total_nodes_; }
     int last_depth() const { return last_depth_; }
