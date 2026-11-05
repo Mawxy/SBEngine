@@ -1,9 +1,9 @@
 // sbtable: builds the match equity table (MET) from hands played at every score.
 //
-//   sbtable [--hands 60000] [--bids 40000] [--rounds 2] [--dets 64] [--nodes 20000]
-//           [--models DIR] [--bidding learned|calibrated] [--met FILE] [--dir table2]
+//   sbtable [--hands 60000] [--bids 40000] [--exact 0] [--rounds 2] [--dets 64] [--nodes 20000]
+//           [--models DIR] [--bidding learned|calibrated] [--met FILE] [--base FILE] [--dir table2]
 //           [--threads N] [--hours 0] [--seed 1]
-//   sbtable --bootstrap 100 [--dir table2]
+//   sbtable --bootstrap 100 [--dir table2] [--base FILE]
 //
 // The first table (sbequity) took the hands of a 30-30 game and assumed chips change hands
 // the same way at every score. Full-game rollouts showed that is wrong late in a game. This
@@ -28,6 +28,15 @@
 // results at exactly these pools; W and V(nobody) average replayed play. Hands where nobody
 // pays loop back to the same pools, which is solved by iteration. Every hand is used from both
 // players' sides.
+//
+// Late-game jockey states (smaller pool kExactHandsMax or less) are sensitive: bidding there
+// runs up to what each side can afford, and play after it depends on how the lead was won.
+// --exact N plays N more full hands from exactly those states, more where the starting table
+// is least certain of the result. Once a state has
+// at least kMinExact hands that started at exactly its pools, its value is simply the average
+// of those hands replayed (no borrowing from other pools at all).
+// --base FILE adds the rows of an earlier round's hands.csv to every solve (not counted toward
+// --hands/--bids/--exact), so a round can add exact hands without replaying everything else.
 //
 // Rounds: round k+1 plays with round k's table, so the table and the play it describes agree.
 // Output: <dir>/round<k>/hands.csv and met.txt per round, then <dir>/met.txt (latest),
@@ -64,8 +73,11 @@ namespace {
 
 constexpr int P = kMetPool;
 constexpr int kExactBidsBelow = 15;  // bidding results only from the exact pools below this
+constexpr int kExactHandsMax = 8;    // jockey states with the smaller pool this or less get exact hands (--exact)
+constexpr int kMinExact = 150;       // exact hands needed before a state uses only its own hands
 
-// Stored row, seat 0's side. kind 'h' = full hand, 'b' = bidding only.
+// Stored row, seat 0's side. kind 'h' = full hand, 'e' = full hand at a late-game jockey
+// state (--exact; used exactly like 'h'), 'b' = bidding only.
 struct Row {
     char kind = 'h';
     int pool0 = 30, pool1 = 30, jockey = -1;  // start; jockey seat, -1 nobody
@@ -114,7 +126,7 @@ std::vector<Row> read_rows(const fs::path& f) {
         r.next_jockey = std::atoi(v[7].c_str());
         r.over = std::atoi(v[8].c_str());
         r.pays = v[9];
-        if (r.pool0 < 1 || r.pool0 > P || r.pool1 < 1 || r.pool1 > P || (r.kind != 'h' && r.kind != 'b')) continue;
+        if (r.pool0 < 1 || r.pool0 > P || r.pool1 < 1 || r.pool1 > P || (r.kind != 'h' && r.kind != 'b' && r.kind != 'e')) continue;
         rows.push_back(r);
     }
     return rows;
@@ -133,8 +145,17 @@ int window_lo(int pool, int r) { return std::max(std::min(pool, P - r), std::min
 // Bidding window: exact below kExactBidsBelow, else up to 2 chips bigger.
 int bid_reach(int a, int b) { return std::min(a, b) < kExactBidsBelow ? 0 : 2; }
 
+// A whole hand from an exact jockey start, from "me"'s side: bid result, then play payments.
+struct Full {
+    int cost_me = 0, cost_opp = 0;
+    std::vector<std::pair<int8_t, int8_t>> pay;
+    int nj = 2;
+    bool over = false;
+};
+
 struct Data {
     std::vector<Bid> bids[P + 1][P + 1][2];     // by exact start pools and jockey (0 me, 1 opp)
+    std::vector<Full> full[P + 1][P + 1][2];    // whole hands by exact start pools and jockey
     std::vector<int> play_at[P + 1][P + 1][3];  // indexes into plays, by play start pools and type
     std::vector<Play> plays;
 };
@@ -158,8 +179,18 @@ void add_row(const Row& r, Data& d) {
             bd.lead = r.leader < 0 ? 0 : (r.leader == me ? 0 : 1);
             d.bids[a][b][j].push_back(bd);
         }
+        if (r.kind == 'b') continue;
+        if (j < 2) {
+            Full f;
+            f.cost_me = cme;
+            f.cost_opp = copp;
+            f.nj = rel(r.next_jockey, me);
+            f.over = r.over != 0;
+            for (auto [p, c] : ev) f.pay.push_back({static_cast<int8_t>(p == me ? 0 : 1), static_cast<int8_t>(c)});
+            d.full[a][b][j].push_back(std::move(f));
+        }
         // Play part (full hands that got past bidding).
-        if (r.kind != 'h' || r.leader < 0) continue;
+        if (r.leader < 0) continue;
         Play pl;
         pl.a = a - cme;
         pl.b = b - copp;
@@ -176,6 +207,7 @@ void add_row(const Row& r, Data& d) {
 struct Solved {
     MetTable t{};
     int min_play = 0, median_play = 0, min_bid = 0, median_bid = 0;
+    int exact_states = 0, late_states = 0, min_exact = 0;  // late-game jockey states using only their own hands
 };
 
 Solved solve(const std::vector<Row>& rows, int min_n = 40) {
@@ -186,7 +218,7 @@ Solved solve(const std::vector<Row>& rows, int min_n = 40) {
     Solved out;
     MetTable& t = out.t;
     static thread_local float W[P + 1][P + 1][2];  // play values after bidding: 0 I lead, 1 opponent leads
-    std::vector<int> play_counts, bid_counts;
+    std::vector<int> play_counts, bid_counts, exact_counts;
     std::vector<int> pick[3];
     std::vector<const Bid*> bpick[2];
     for (int s = 2; s <= 2 * P; ++s)
@@ -235,6 +267,31 @@ Solved solve(const std::vector<Row>& rows, int min_n = 40) {
                 if (pa == a && pb == b) return v[h.nj];
                 return static_cast<double>(t.p[pa][pb][h.nj]);
             };
+            // Late-game jockey states with enough hands from exactly these pools: those hands alone.
+            bool use_full[2] = {false, false};
+            for (int j = 0; j < 2; ++j)
+                if (std::min(a, b) <= kExactHandsMax) {
+                    const int n = static_cast<int>(d.full[a][b][j].size());
+                    ++out.late_states;
+                    exact_counts.push_back(n);
+                    use_full[j] = n >= kMinExact;
+                    out.exact_states += use_full[j];
+                }
+            const auto full_value = [&](const Full& f, const double* v) {
+                int pa = a - f.cost_me, pb = b - f.cost_opp;
+                if (pa <= 0) return 0.0;
+                if (pb <= 0) return 1.0;
+                for (auto [payer, c] : f.pay) {
+                    if (payer == 0) pa -= c;
+                    else pb -= c;
+                    if (pa <= 0 && pb <= 0) return 0.5;
+                    if (pa <= 0) return 0.0;
+                    if (pb <= 0) return 1.0;
+                }
+                if (f.over) return static_cast<double>(t.p[pa][pb][2]);  // cannot happen at exact pools
+                if (pa == a && pb == b) return v[f.nj];
+                return static_cast<double>(t.p[pa][pb][f.nj]);
+            };
             // Unknowns: v[0..2] = V(me jockey), V(opp jockey), V(nobody); w[0..1] = W(I lead), W(opp leads).
             double v[3] = {0.5, 0.5, 0.5}, w[2] = {0.5, 0.5};
             for (int it = 0; it < 500; ++it) {
@@ -248,6 +305,11 @@ Solved solve(const std::vector<Row>& rows, int min_n = 40) {
                 }
                 for (int j = 0; j < 2; ++j) {
                     double sum = 0;
+                    if (use_full[j]) {
+                        for (const Full& f : d.full[a][b][j]) sum += full_value(f, v);
+                        nv[j] = sum / d.full[a][b][j].size();
+                        continue;
+                    }
                     for (const Bid* bd : bpick[j]) {
                         const int pa = a - bd->cost_me, pb = b - bd->cost_opp;
                         if (pa <= 0) sum += 0;
@@ -273,6 +335,8 @@ Solved solve(const std::vector<Row>& rows, int min_n = 40) {
     out.median_play = play_counts[play_counts.size() / 2];
     out.min_bid = bid_counts.front();
     out.median_bid = bid_counts[bid_counts.size() / 2];
+    std::sort(exact_counts.begin(), exact_counts.end());
+    out.min_exact = exact_counts.empty() ? 0 : exact_counts.front();
     return out;
 }
 
@@ -282,6 +346,18 @@ struct Sampler {
     std::vector<std::tuple<int, int, int>> states;  // pool0, pool1, jockey seat
     std::discrete_distribution<int> dist;
     std::vector<std::tuple<int, int, int>> bid_states;  // jockey states below kExactBidsBelow (one per mirrored pair)
+    std::vector<std::tuple<int, int, int>> exact_states;  // seat 0 jockey, smaller pool <= kExactHandsMax (covers seat 1 by mirroring)
+    std::discrete_distribution<int> exact_dist;
+    // Late-game hands go where the result is least certain (Neyman allocation): a state the
+    // starting table puts near 50% gets the most, a near-certain one fewer (but never none).
+    void weight_exact(const MetTable* t) {
+        std::vector<double> w;
+        for (auto& [a, b, j] : exact_states) {
+            const double v = t ? t->p[a][b][0] : 0.5;
+            w.push_back(std::max(0.15, std::sqrt(std::max(0.0, v * (1 - v))) / 0.5));
+        }
+        exact_dist = std::discrete_distribution<int>(w.begin(), w.end());
+    }
     Sampler() {
         std::vector<double> w;
         for (int a = 1; a <= P; ++a)
@@ -290,6 +366,7 @@ struct Sampler {
                     states.push_back({a, b, j});
                     w.push_back((std::min(a, b) <= 10 ? 2.5 : 1.0) / ((reach(a) + 1) * (reach(b) + 1)));
                     // (a, b, seat 0 jockey) mirrors (b, a, seat 1 jockey): list each pair once.
+                    if (j == 0 && std::min(a, b) <= kExactHandsMax) exact_states.push_back({a, b, 0});
                     if (j == 0 && std::min(a, b) < kExactBidsBelow) {
                         bid_states.push_back({a, b, 0});
                         bid_states.push_back({a, b, 1});
@@ -379,7 +456,8 @@ double jockey_chips(const MetTable& t, int a, int b) {
 }
 
 struct RoundInfo {
-    int hands = 0, bids = 0, min_play = 0, median_play = 0, min_bid = 0, median_bid = 0;
+    int hands = 0, bids = 0, exact = 0, min_play = 0, median_play = 0, min_bid = 0, median_bid = 0;
+    int exact_states = 0, late_states = 0, min_exact = 0;
     double change_mean = -1, change_max = -1;  // vs the table the round played with
     MetTable t{};
 };
@@ -391,12 +469,15 @@ void write_report(const fs::path& dir, const MetTable& first, const std::vector<
       << " chips) from start states spread over every score with the equity engine, then solves the table by backward "
          "induction. Bidding results come from the exact pools; play from the same or slightly bigger pools. Round k+1 plays "
          "with round k's table. Change is how far each cell moved from the table the round played with, in win % points.\n\n"
-      << "| round | hands | bidding-only | play samples per state (fewest / median) | bidding samples per state (fewest / median) "
-         "| mean change | largest change |\n|---|---|---|---|---|---|---|\n";
+      << "Late-game jockey states (smaller pool " << kExactHandsMax << " or less) with at least " << kMinExact
+      << " hands from exactly their pools use only those hands.\n\n"
+      << "| round | hands | bidding-only | late-game hands | play samples per state (fewest / median) | bidding samples per state "
+         "(fewest / median) | late-game states on exact hands (fewest hands) | mean change | largest change |\n"
+         "|---|---|---|---|---|---|---|---|---|\n";
     for (size_t k = 0; k < rounds.size(); ++k) {
         const RoundInfo& r = rounds[k];
-        o << "| " << k + 1 << " | " << r.hands << " | " << r.bids << " | " << r.min_play << " / " << r.median_play << " | " << r.min_bid
-          << " / " << r.median_bid << " | " << (r.change_mean < 0 ? std::string("") : fmt("%.2f", r.change_mean)) << " | "
+        o << "| " << k + 1 << " | " << r.hands << " | " << r.bids << " | " << r.exact << " | " << r.min_play << " / " << r.median_play
+          << " | " << r.min_bid << " / " << r.median_bid << " | " << r.exact_states << " of " << r.late_states << " (" << r.min_exact << ") | " << (r.change_mean < 0 ? std::string("") : fmt("%.2f", r.change_mean)) << " | "
           << (r.change_max < 0 ? std::string("") : fmt("%.1f", r.change_max)) << " |\n";
     }
     if (rounds.empty()) return;
@@ -432,14 +513,15 @@ void write_report(const fs::path& dir, const MetTable& first, const std::vector<
       << "` to sbcheck or sbsweep, or copy met.txt into the models folder (the app loads it from there).\n";
 }
 
-int bootstrap(const fs::path& dir, int samples, int threads) {
+int bootstrap(const fs::path& dir, int samples, int threads, const std::vector<Row>& base) {
     int k = 0;
     while (fs::exists(dir / ("round" + std::to_string(k + 1)) / "met.txt")) ++k;
     if (k == 0) {
         std::printf("no finished round in %s\n", dir.string().c_str());
         return 1;
     }
-    const std::vector<Row> rows = read_rows(dir / ("round" + std::to_string(k)) / "hands.csv");
+    std::vector<Row> rows = read_rows(dir / ("round" + std::to_string(k)) / "hands.csv");
+    rows.insert(rows.end(), base.begin(), base.end());
     std::vector<double> sum(sizeof(MetTable) / sizeof(float), 0.0), sumsq(sum.size(), 0.0);
     std::mutex mu;
     std::atomic<int> next{0};
@@ -506,21 +588,33 @@ int main(int argc, char** argv) {
     const int hw = static_cast<int>(std::thread::hardware_concurrency());
     const int threads = std::max(1, std::atoi(get("threads", std::to_string(std::max(1, hw - 1))).c_str()));
     fs::create_directories(dir);
-    if (a.count("bootstrap")) return bootstrap(dir, std::max(2, std::atoi(a["bootstrap"].c_str())), threads);
 
-    const int target_h = std::max(100, std::atoi(get("hands", "60000").c_str()));
+    const int target_h = std::max(0, std::atoi(get("hands", "60000").c_str()));
     const int target_b = std::max(0, std::atoi(get("bids", "40000").c_str()));
+    const int target_e = std::max(0, std::atoi(get("exact", "0").c_str()));
     const int rounds = std::max(1, std::atoi(get("rounds", "2").c_str()));
     const int dets = std::atoi(get("dets", "64").c_str());
     const long long nodes = std::atoll(get("nodes", "20000").c_str());
     const bool learned = get("bidding", "learned") == "learned";
     const std::string models_dir = get("models", "");
+    const std::string base_file = get("base", "");
     const double hours = std::atof(get("hours", "0").c_str());
     const uint64_t seed = std::strtoull(get("seed", "1").c_str(), nullptr, 10);
     const std::string models_line = (models_dir.empty() ? "none (untrained)" : load_models_from(models_dir)) + load_met_arg(a);
+    std::vector<Row> base_rows;
+    if (!base_file.empty()) {
+        base_rows = read_rows(base_file);
+        if (base_rows.empty()) {
+            std::fprintf(stderr, "no rows in --base %s\n", base_file.c_str());
+            return 1;
+        }
+    }
+    if (a.count("bootstrap")) return bootstrap(dir, std::max(2, std::atoi(a["bootstrap"].c_str())), threads, base_rows);
     const std::string settings = std::to_string(dets) + "x" + std::to_string(nodes) + ", bidding " + (learned ? "learned" : "calibrated") +
                                  ", models " + models_line + ", seed " + std::to_string(seed) + ", " + std::to_string(target_h) +
-                                 " hands and " + std::to_string(target_b) + " bidding-only deals per round";
+                                 " hands, " + std::to_string(target_b) + " bidding-only deals and " + std::to_string(target_e) +
+                                 " late-game hands per round" +
+                                 (base_file.empty() ? "" : ", plus " + std::to_string(base_rows.size()) + " rows from " + base_file);
 
     // The table the first round plays with (built-in, --models met.txt, or --met).
     static MetTable start_t{};
@@ -529,11 +623,19 @@ int main(int argc, char** argv) {
     std::vector<RoundInfo> info;
     const auto t0 = Clock::now();
     const auto out_of_time = [&] { return hours > 0 && std::chrono::duration<double>(Clock::now() - t0).count() > hours * 3600; };
-    std::printf("sbtable: %d rounds of %d hands + %d bidding-only deals, %d threads, %d x %lld\nmodels: %s\nFolder: %s\n", rounds,
-                target_h, target_b, threads, dets, nodes, models_line.c_str(), dir.string().c_str());
+    std::printf("sbtable: %d rounds of %d hands + %d bidding-only deals + %d late-game hands, %d threads, %d x %lld\nmodels: %s\n"
+                "%sFolder: %s\n",
+                rounds, target_h, target_b, target_e, threads, dets, nodes, models_line.c_str(),
+                base_file.empty() ? "" : ("base: " + std::to_string(base_rows.size()) + " rows from " + base_file + "\n").c_str(),
+                dir.string().c_str());
     std::fflush(stdout);
     const SearchParams sp = make_params(dets, nodes, true, learned);
-    const Sampler sampler;
+    Sampler sampler;
+    sampler.weight_exact(met_active());
+    const auto count = [](const std::vector<Row>& rows, int& h, int& b, int& e) {
+        h = b = e = 0;
+        for (const Row& r : rows) (r.kind == 'h' ? h : r.kind == 'b' ? b : e)++;
+    };
 
     for (int k = 1; k <= std::min(rounds, 63); ++k) {
         const fs::path rd = dir / ("round" + std::to_string(k));
@@ -544,82 +646,95 @@ int main(int argc, char** argv) {
         const MetTable& played_with = k == 1 ? start_t : round_t[k - 1];
         met_active() = &played_with;
 
-        int have_h = 0, have_b = 0;
-        for (const Row& r : read_rows(csv)) (r.kind == 'h' ? have_h : have_b)++;
-        if (have_h < target_h || have_b < target_b) {
-            std::printf("round %d: %d of %d hands and %d of %d bidding-only deals done\n", k, have_h, target_h, have_b, target_b);
+        int have_h, have_b, have_e;
+        count(read_rows(csv), have_h, have_b, have_e);
+        if (have_h < target_h || have_b < target_b || have_e < target_e) {
+            std::printf("round %d: %d of %d hands, %d of %d bidding-only deals, %d of %d late-game hands done\n", k, have_h, target_h,
+                        have_b, target_b, have_e, target_e);
             std::fflush(stdout);
             std::ofstream out(csv, std::ios::app);
             std::mutex mu;
-            int done_h = have_h, done_b = have_b, since = 0;
+            int done[3] = {have_h, have_b, have_e};
+            const int target[3] = {target_h, target_b, target_e};
+            const double cost[3] = {1.0, 0.3, 1.0};  // rough time per deal, for the estimate of time left
+            int since = 0;
             std::atomic<long long> next_bid{have_b};
             const auto tr = Clock::now();
+            const double work0 = cost[0] * (target_h - have_h) + cost[1] * (target_b - have_b) + cost[2] * (target_e - have_e);
             std::vector<std::thread> ts;
             for (int t = 0; t < threads; ++t)
                 ts.emplace_back([&, t] {
                     std::mt19937_64 rng(mix(seed * 1000003ull + static_cast<uint64_t>(k) * 7919ull +
-                                            static_cast<uint64_t>(have_h + have_b) * 31 + t));
+                                            static_cast<uint64_t>(have_h + have_b + have_e) * 31 + t));
                     std::discrete_distribution<int> dist = sampler.dist;
                     for (;;) {
                         if (out_of_time()) return;
-                        bool want_h, want_b;
+                        double left[3];
                         {
                             std::lock_guard<std::mutex> lk(mu);
-                            want_h = done_h < target_h;
-                            want_b = done_b < target_b;
+                            for (int q = 0; q < 3; ++q) left[q] = std::max(0, target[q] - done[q]);
                         }
-                        if (!want_h && !want_b) return;
-                        // Mix the two kinds in proportion to what is left.
-                        const bool bid_only =
-                            want_b && (!want_h || std::uniform_real_distribution<double>(0, 1)(rng) <
-                                                      static_cast<double>(target_b - done_b) / ((target_b - done_b) + (target_h - done_h)));
+                        if (left[0] + left[1] + left[2] <= 0) return;
+                        // Mix the kinds in proportion to what is left.
+                        const int kind_i = std::discrete_distribution<int>({left[0], left[1], left[2]})(rng);
                         Row r;
-                        if (bid_only) {
+                        if (kind_i == 1) {
                             // Cycle through the low-pool jockey states so each gets its share.
                             const auto& s = sampler.bid_states[static_cast<size_t>(next_bid++ % sampler.bid_states.size())];
                             r = play('b', std::get<0>(s), std::get<1>(s), std::get<2>(s), sp, rng);
+                        } else if (kind_i == 2) {
+                            std::discrete_distribution<int> ed = sampler.exact_dist;
+                            const auto& s = sampler.exact_states[static_cast<size_t>(ed(rng))];
+                            r = play('e', std::get<0>(s), std::get<1>(s), std::get<2>(s), sp, rng);
                         } else {
                             const auto [p0, p1, j] = sampler.states[static_cast<size_t>(dist(rng))];
                             r = play('h', p0, p1, j, sp, rng);
                         }
                         std::lock_guard<std::mutex> lk(mu);
-                        if (bid_only ? done_b >= target_b : done_h >= target_h) continue;
+                        if (done[kind_i] >= target[kind_i]) continue;
                         write_row(out, r);
-                        (bid_only ? done_b : done_h)++;
+                        ++done[kind_i];
                         if (++since % 250 == 0) {
                             out.flush();
                             const double el = std::chrono::duration<double>(Clock::now() - tr).count();
-                            const double frac_done = (static_cast<double>(done_h - have_h) + 0.15 * (done_b - have_b)) /
-                                                     std::max(1.0, (target_h - have_h) + 0.15 * (target_b - have_b));
-                            std::printf("round %d: %d / %d hands, %d / %d bidding-only (about %.1f h left in this round)\n", k, done_h,
-                                        target_h, done_b, target_b, frac_done > 0 ? el * (1 - frac_done) / frac_done / 3600 : 0.0);
+                            const double work_left = cost[0] * (target[0] - done[0]) + cost[1] * (target[1] - done[1]) + cost[2] * (target[2] - done[2]);
+                            const double frac = work0 > 0 ? 1 - work_left / work0 : 1;
+                            std::printf("round %d: %d / %d hands, %d / %d bidding-only, %d / %d late-game (about %.1f h left in this round)\n", k,
+                                        done[0], target[0], done[1], target[1], done[2], target[2], frac > 0 ? el * (1 - frac) / frac / 3600 : 0.0);
                             std::fflush(stdout);
                         }
                     }
                 });
             for (auto& th : ts) th.join();
             out.close();
-            have_h = have_b = 0;
-            for (const Row& r : read_rows(csv)) (r.kind == 'h' ? have_h : have_b)++;
-            if (have_h < target_h || have_b < target_b) {
+            count(read_rows(csv), have_h, have_b, have_e);
+            if (have_h < target_h || have_b < target_b || have_e < target_e) {
                 std::printf("\nStopped in round %d. Run again to resume.\n", k);
                 return 0;
             }
         }
-        const Solved sv = solve(read_rows(csv));
+        std::vector<Row> rows = read_rows(csv);
+        rows.insert(rows.end(), base_rows.begin(), base_rows.end());
+        const Solved sv = solve(rows);
         round_t[k] = sv.t;
         RoundInfo ri;
         ri.hands = have_h;
         ri.bids = have_b;
+        ri.exact = have_e;
         ri.min_play = sv.min_play;
         ri.median_play = sv.median_play;
         ri.min_bid = sv.min_bid;
         ri.median_bid = sv.median_bid;
+        ri.exact_states = sv.exact_states;
+        ri.late_states = sv.late_states;
+        ri.min_exact = sv.min_exact;
         ri.change_mean = mean_abs_diff(sv.t, played_with, &ri.change_max);
         ri.t = sv.t;
         info.push_back(ri);
-        const std::string header =
-            std::to_string(have_h) + " hands and " + std::to_string(have_b) + " bidding-only deals at every score, round " + std::to_string(k);
+        const std::string header = std::to_string(have_h) + " hands, " + std::to_string(have_b) + " bidding-only deals and " +
+                                   std::to_string(have_e) + " late-game hands" +
+                                   (base_file.empty() ? "" : " plus " + std::to_string(base_rows.size()) + " base rows") + ", round " +
+                                   std::to_string(k);
         met_save(sv.t, (rd / "met.txt").string(), header);
         met_save(sv.t, (dir / "met.txt").string(), header);
         write_cpp(sv.t, dir / "met_table.cpp", header);
