@@ -22,6 +22,17 @@
 //   the hand (match equity table, or 1/0 if the game ended). Also reports the chips each
 //   choice nets over the rest of the hand.
 //
+//   sbcheck post     [--deals 50000] [--pools 30-30] [--engine equity|chips] [--dets 64]
+//                    [--nodes 20000] [--models DIR] [--met FILE] [--dir check-post] [--threads N]
+//                    [--hours 0] [--seed 1]
+//
+// post: what is holding the post (leading the hand) worth, and for which hands? Plays every
+//   deal twice, once with each player holding the post (the other passes, so nothing is paid),
+//   same tiles and boneyard both times, the same engine on both sides. Reports the swing in
+//   chips for the hand and in game equity at its end (which counts who is jockey next), overall
+//   and by the hand's doubles, best post tile, longest suit and total pips. results.csv keeps
+//   both hands of every deal for later fitting.
+//
 // --met FILE uses that match equity table (from sbtable) for play and for the comparison.
 // Both modes write results.csv (resumable: run the same command again to continue) and
 // REPORT.md in --dir. Stop any time.
@@ -496,11 +507,221 @@ int run_disagree(std::map<std::string, std::string>& a) {
     return 0;
 }
 
+
+// ---------------------------------------------------------------- post
+
+// What a hand's features are, for grouping.
+struct HandFeat {
+    int doubles = 0, best_post = 0, longest = 0, pips = 0;
+};
+
+HandFeat features(TileMask m) {
+    HandFeat f;
+    for (int t = 0; t < kNumTiles; ++t)
+        if (m & tile_bit(t)) {
+            f.doubles += is_double(t);
+            f.pips += tile_pips(t);
+            const int lead = is_double(t) ? 2 * tile_hi(t) : tile_pips(t);
+            if (lead > 0 && lead % 5 == 0) f.best_post = std::max(f.best_post, lead);
+        }
+    for (int pip = 0; pip < kNumPips; ++pip) f.longest = std::max(f.longest, tile_count(m & kSuit[pip]));
+    return f;
+}
+
+int run_post(std::map<std::string, std::string>& a) {
+    const auto get = [&](const char* k, const std::string& d) { return a.count(k) ? a[k] : d; };
+    const int deals = std::max(1, std::atoi(get("deals", "50000").c_str()));
+    int pool[2] = {30, 30};
+    std::sscanf(get("pools", "30-30").c_str(), "%d-%d", &pool[0], &pool[1]);
+    const bool equity = get("engine", "equity") != "chips";
+    const int dets = std::atoi(get("dets", "64").c_str());
+    const long long nodes = std::atoll(get("nodes", "20000").c_str());
+    const bool learned = get("bidding", "learned") == "learned";
+    const std::string models_dir = get("models", "");
+    const std::string dir = get("dir", "check-post");
+    const double hours = std::atof(get("hours", "0").c_str());
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    const int threads = std::max(1, std::atoi(get("threads", std::to_string(std::max(1, hw - 1))).c_str()));
+    const uint64_t seed = std::strtoull(get("seed", "1").c_str(), nullptr, 10);
+    const std::string models_line = (models_dir.empty() ? "none (untrained)" : load_models_from(models_dir)) + load_met_arg(a);
+    fs::create_directories(dir);
+    const std::string csv = dir + "/results.csv";
+    const std::string settings = "post, pools " + std::to_string(pool[0]) + "-" + std::to_string(pool[1]) + ", engine " +
+                                 (equity ? "equity" : "chips") + ", " + std::to_string(dets) + "x" + std::to_string(nodes) + ", models " +
+                                 models_line + ", seed " + std::to_string(seed);
+    if (!open_results(csv, settings, "deal,hand1,hand2,net1_if_1_posts,net1_if_2_posts,out_if_1_posts,out_if_2_posts,edge1_if_1_posts,edge1_if_2_posts"))
+        return 1;
+
+    struct Deal {
+        int deal = 0;
+        TileMask h[2] = {0, 0};
+        int net[2] = {0, 0};      // seat 1's chips for the hand when seat s posts (s = 0, 1)
+        int out[2] = {-1, -1};    // who went out (seat; -1 block, -2 game over) when seat s posts
+        double edge[2] = {0, 0};  // seat 1's game equity at the end of the hand, 100 x edge
+    };
+    std::vector<Deal> rows;
+    std::set<int> done;
+    {
+        std::ifstream in(csv);
+        for (std::string line; std::getline(in, line);) {
+            if (line.empty() || line[0] == '#' || line[0] == 'd') continue;
+            Deal d;
+            unsigned h0, h1;
+            if (std::sscanf(line.c_str(), "%d,%x,%x,%d,%d,%d,%d,%lf,%lf", &d.deal, &h0, &h1, &d.net[0], &d.net[1], &d.out[0], &d.out[1],
+                            &d.edge[0], &d.edge[1]) != 9)
+                continue;
+            d.h[0] = h0;
+            d.h[1] = h1;
+            if (done.insert(d.deal).second) rows.push_back(d);
+        }
+    }
+
+    std::mutex mu;
+    std::ofstream out(csv, std::ios::app);
+    const auto t0 = Clock::now();
+    const auto deadline = hours > 0 ? t0 + std::chrono::seconds(static_cast<long long>(hours * 3600)) : Clock::time_point::max();
+    std::atomic<int> next{0};
+    int fresh = 0;
+
+    const auto report = [&](bool fin) {
+        // Every deal counts for both hands: from each side, what I net when I hold the post,
+        // what I net when the opponent holds it, and the swing between the two (the post's
+        // value to me for this hand). In equity, the same at the end of the hand (this
+        // includes who is jockey next).
+        struct Agg {
+            double n = 0, mine = 0, theirs = 0, sw = 0, sw2 = 0, eq = 0, eq2 = 0, out_mine = 0, out_theirs = 0;
+            void add(double m, double t, double e, bool om, bool ot) {
+                ++n;
+                mine += m;
+                theirs += t;
+                sw += m - t;
+                sw2 += (m - t) * (m - t);
+                eq += e;
+                eq2 += e * e;
+                out_mine += om;
+                out_theirs += ot;
+            }
+            std::string row(const std::string& label) const {
+                if (n == 0) return "| " + label + " | 0 | | | | | | |\n";
+                const double s = sw / n, se = std::sqrt(std::max(0.0, sw2 / n - s * s) / n);
+                const double e = eq / n, ee = std::sqrt(std::max(0.0, eq2 / n - e * e) / n);
+                return "| " + label + " | " + std::to_string(static_cast<long long>(n)) + " | " + fmt("%+.2f", mine / n) + " | " +
+                       fmt("%+.2f", theirs / n) + " | **" + fmt("%.2f", s) + "** ± " + fmt("%.2f", 1.96 * se) + " | " + fmt("%.1f", e) +
+                       " ± " + fmt("%.1f", 1.96 * ee) + " | " + fmt("%.0f%%", 100 * out_mine / n) + " / " + fmt("%.0f%%", 100 * out_theirs / n) +
+                       " |\n";
+            }
+        };
+        Agg all, by_dbl[5], by_post[3], by_long[5], by_pips[4], combo[3][3];
+        for (const Deal& d : rows)
+            for (int me = 0; me < 2; ++me) {
+                const int sgn = me == 0 ? 1 : -1;
+                const double mine = sgn * d.net[me], theirs = sgn * d.net[1 - me];
+                const double e = sgn * (d.edge[me] - d.edge[1 - me]);
+                const bool om = d.out[me] == me, ot = d.out[1 - me] == me;
+                const HandFeat f = features(d.h[me]);
+                all.add(mine, theirs, e, om, ot);
+                by_dbl[std::min(f.doubles, 4)].add(mine, theirs, e, om, ot);
+                by_post[f.best_post == 10 ? 2 : f.best_post == 5 ? 1 : 0].add(mine, theirs, e, om, ot);
+                by_long[std::clamp(f.longest - 2, 0, 4)].add(mine, theirs, e, om, ot);
+                by_pips[f.pips < 35 ? 0 : f.pips < 42 ? 1 : f.pips < 49 ? 2 : 3].add(mine, theirs, e, om, ot);
+                combo[std::min(f.doubles, 2)][f.best_post == 10 ? 2 : f.best_post == 5 ? 1 : 0].add(mine, theirs, e, om, ot);
+            }
+        const std::string head =
+            "hands | I net when I post | I net when they post | **post worth (chips)** | post worth (win % points) | I go out: I post / they post "
+            "|\n|---|---|---|---|---|---|---|\n";
+        std::ostringstream o;
+        o << "# What the post is worth\n\n"
+          << "Each deal is played twice from " << pool[0] << "-" << pool[1] << ", once with each player holding the post (the other passes, so "
+          << "nothing is paid for it), by the " << (equity ? "equity" : "chip") << " engine on both sides (" << dets << " samples x " << nodes
+          << " nodes, models: " << models_line << "). Same tiles and same boneyard both times. Every deal counts for both players' hands.\n\n"
+          << "**Post worth** is what I net with the post minus what I net without it, for this hand only, in chips. In win % points it is "
+             "the same difference in game equity at the end of the hand, so it also counts who is jockey next. Ranges are 95%.\n\n"
+          << "## All hands\n\n| | " << head << all.row("all");
+        o << "\n## By doubles in my hand\n\n| doubles | " << head;
+        for (int k = 0; k < 5; ++k) o << by_dbl[k].row(k < 4 ? std::to_string(k) : "4+");
+        o << "\n## By my best post tile (what it scores on the post)\n\n| best post tile | " << head
+          << by_post[2].row("10 ([5-5] or [6-4])") << by_post[1].row("5 ([5-0], [4-1] or [3-2])") << by_post[0].row("none");
+        o << "\n## By my longest suit (tiles sharing one number)\n\n| longest suit | " << head;
+        for (int k = 0; k < 5; ++k) o << by_long[k].row(k < 4 ? std::to_string(k + 2) : "6+");
+        o << "\n## By total pips in my hand\n\n| pips | " << head << by_pips[0].row("under 35") << by_pips[1].row("35 to 41")
+          << by_pips[2].row("42 to 48") << by_pips[3].row("49+");
+        o << "\n## Doubles and best post tile together (post worth in chips, hands)\n\n| doubles | 10 | 5 | none |\n|---|---|---|---|\n";
+        for (int dd = 0; dd < 3; ++dd) {
+            o << "| " << (dd < 2 ? std::to_string(dd) : "2+") << " |";
+            for (int pp = 2; pp >= 0; --pp) {
+                const Agg& x = combo[dd][pp];
+                o << " " << (x.n ? fmt("%.2f", x.sw / x.n) + " (" + std::to_string(static_cast<long long>(x.n)) + ")" : std::string("")) << " |";
+            }
+            o << "\n";
+        }
+        const double el = std::chrono::duration<double>(Clock::now() - t0).count();
+        o << "\n" << rows.size() << " of " << deals << " deals done (" << 2 * rows.size() << " hands played). " << (fin ? "Finished" : "Running")
+          << ", " << fmt("%.1f", el / 3600) << " h this session.\n";
+        std::ofstream(dir + "/REPORT.md") << o.str();
+        std::printf("\n%s", o.str().c_str());
+        std::fflush(stdout);
+    };
+
+    std::printf("sbcheck post: %d deals from %d-%d, %s engine, %d threads, %d x %lld\nmodels: %s\n%zu deals already done. Folder: %s\n", deals,
+                pool[0], pool[1], equity ? "equity" : "chip", threads, dets, nodes, models_line.c_str(), rows.size(), dir.c_str());
+    std::fflush(stdout);
+    const SearchParams P = make_params(dets, nodes, equity, learned);
+    std::vector<std::thread> ts;
+    for (int t = 0; t < threads; ++t)
+        ts.emplace_back([&] {
+            for (;;) {
+                if (Clock::now() >= deadline) return;
+                const int k = next++;
+                if (k >= deals) return;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (done.count(k)) continue;
+                }
+                const uint64_t deal_seed = mix(seed * 0x9057ull + static_cast<uint64_t>(k));
+                Deal d;
+                d.deal = k;
+                for (int s = 0; s < 2; ++s) {
+                    // Seat s holds the post: make it jockey and have the other side pass.
+                    std::mt19937_64 deal_rng(deal_seed);
+                    std::mt19937_64 rng(mix(deal_seed + 17));  // same search seeds both times
+                    Table tb;
+                    tb.start(deal_rng, pool[0], pool[1], s);
+                    if (s == 0) {
+                        d.h[0] = tb.g.hand(0);
+                        d.h[1] = tb.g.hand(1);
+                    }
+                    tb.act(Action::make_bid(0));
+                    for (int g2 = 0; g2 < 2000 && tb.in_hand(); ++g2) {
+                        if (Clock::now() >= deadline) return;
+                        tb.act(decide(tb, P, rng()));
+                    }
+                    d.net[s] = (pool[1] - tb.g.pool(1)) - (pool[0] - tb.g.pool(0));
+                    d.out[s] = tb.g.phase() == Phase::GameOver ? -2 : tb.g.last_hand_end() == HandEnd::Domino ? tb.g.jockey() : -1;
+                    d.edge[s] = 100.0 * game_edge_after(tb.g, 0);
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                done.insert(k);
+                rows.push_back(d);
+                char hx[2][16];
+                std::snprintf(hx[0], sizeof hx[0], "%x", static_cast<unsigned>(d.h[0]));
+                std::snprintf(hx[1], sizeof hx[1], "%x", static_cast<unsigned>(d.h[1]));
+                out << d.deal << ',' << hx[0] << ',' << hx[1] << ',' << d.net[0] << ',' << d.net[1] << ',' << d.out[0] << ',' << d.out[1] << ','
+                    << fmt("%.3f", d.edge[0]) << ',' << fmt("%.3f", d.edge[1]) << '\n';
+                out.flush();
+                if (++fresh % 500 == 0) report(false);
+            }
+        });
+    for (auto& th : ts) th.join();
+    report(true);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2 || (std::string(argv[1]) != "rollout" && std::string(argv[1]) != "disagree")) {
-        std::fprintf(stderr, "usage: sbcheck rollout|disagree [--option value ...] (see the top of tools/sbcheck.cpp)\n");
+    const std::string mode = argc > 1 ? argv[1] : "";
+    if (mode != "rollout" && mode != "disagree" && mode != "post") {
+        std::fprintf(stderr, "usage: sbcheck rollout|disagree|post [--option value ...] (see the top of tools/sbcheck.cpp)\n");
         return 1;
     }
     std::map<std::string, std::string> a;
@@ -509,5 +730,5 @@ int main(int argc, char** argv) {
         if (k.rfind("--", 0) == 0) k = k.substr(2);
         a[k] = argv[i + 1];
     }
-    return std::string(argv[1]) == "rollout" ? run_rollout(a) : run_disagree(a);
+    return mode == "rollout" ? run_rollout(a) : mode == "disagree" ? run_disagree(a) : run_post(a);
 }
