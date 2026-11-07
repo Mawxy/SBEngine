@@ -571,6 +571,7 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
     // state with the price paid out of the payer's pool).
     std::function<double(int)> win_at, concede_at;
     if (!p.equity) {
+        r.raw_lead_value = r.ev_i_lead - r.ev_opp_leads;
         const double mid = (r.ev_i_lead + r.ev_opp_leads) / 2;
         double half = (r.ev_i_lead - r.ev_opp_leads) / 2 * p.bid_calibration;
         if (p.bid_model) {
@@ -613,6 +614,7 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
             return 100.0 * e / D;
         };
         const double gap0 = raw_win(0) - raw_concede(0);
+        r.raw_lead_value = gap0;
         double target = gap0 * p.bid_calibration;
         if (p.bid_model) {
             int idx[kBidInputs];

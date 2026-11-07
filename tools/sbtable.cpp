@@ -509,6 +509,29 @@ void write_report(const fs::path& dir, const MetTable& first, const std::vector<
                                                         {2, 2}, {20, 10}, {10, 20}})
         o << "| " << a << "-" << b << " | " << fmt("%.1f", 100 * t.p[a][b][0]) << " | " << fmt("%.1f", 100 * t.p[a][b][2]) << " | "
           << fmt("%.1f", 100 * t.p[a][b][1]) << " | " << fmt("%.1f", jockey_chips(t, a, b)) << " |\n";
+    // More chips can never be worse: list every cell where one more chip of mine lowers my chance.
+    {
+        std::vector<std::tuple<double, int, int, int>> bad;
+        for (int j = 0; j < 3; ++j)
+            for (int a = 1; a < P; ++a)
+                for (int b = 1; b <= P; ++b) {
+                    const double d = 100.0 * (t.p[a][b][j] - t.p[a + 1][b][j]);
+                    if (d > 1.0) bad.push_back({d, a, b, j});
+                }
+        std::sort(bad.rbegin(), bad.rend());
+        o << "\n## Chip check\n\nOne more chip can never lower your chance of winning. Cells where the table says it does by more "
+             "than 1 point (more than about 2 is beyond noise and points to a problem in how the engine plays there):\n\n";
+        if (bad.empty()) o << "None.\n";
+        else {
+            o << "| my pool | opponent's pool | jockey | win % with one chip fewer | win % | drop |\n|---|---|---|---|---|---|\n";
+            for (size_t i = 0; i < bad.size() && i < 20; ++i) {
+                const auto [d, a, b, j] = bad[i];
+                o << "| " << a + 1 << " | " << b << " | " << jn[j] << " | " << fmt("%.1f", 100 * t.p[a][b][j]) << " | "
+                  << fmt("%.1f", 100 * t.p[a + 1][b][j]) << " | " << fmt("%.1f", d) << " |\n";
+            }
+            if (bad.size() > 20) o << "\n" << bad.size() - 20 << " more.\n";
+        }
+    }
     o << "\nTo use it: pass `--met " << (dir / "met.txt").string()
       << "` to sbcheck or sbsweep, or copy met.txt into the models folder (the app loads it from there).\n";
 }

@@ -122,6 +122,7 @@ struct BidEval {
     double ev_i_lead = 0;     // chips, rest of hand, if I lead
     double ev_opp_leads = 0;  // chips, rest of hand, if opponent leads
     double lead_value = 0;    // difference
+    double raw_lead_value = 0;  // the search's own estimate of the difference, before calibration
     Outcome if_i_lead;        // hand outcome for me if I lead (my best lead)
     Outcome if_opp_leads;     // hand outcome for me if the opponent leads
     int walk_away = 0;        // highest bid worth reaching in a bidding war

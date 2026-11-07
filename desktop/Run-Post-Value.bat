@@ -1,5 +1,5 @@
 @echo off
-rem What holding the post is worth, and for which hands: 50,000 deals at 30-30, each played twice (once with each player holding the post).
+rem What holding the post is worth (and how far off the bidding estimate is) at 30-30, 10-10, 5-5, 3-3 and 2-2: 50,000 deals, each played twice (once with each player holding the post).
 rem Put this and sbcheck.exe next to SpectacularBid.exe (the folder with training2\promoted or training\promoted).
 rem Results: check-post-%TNAME%\REPORT.md. Close the window or press Ctrl+C to pause; double-click again to resume.
 cd /d "%~dp0"
@@ -14,7 +14,7 @@ if exist table2\met.txt set TNAME=table2
 if exist table4\met.txt set TNAME=table4
 if "%TNAME%"=="" (echo No equity table found. Run Build-Table.bat first. & pause & exit /b 1)
 echo Using %TNAME%\met.txt
-sbcheck.exe post --deals 50000 --pools 30-30 --engine equity --dets 64 --nodes 20000 --bidding learned --models %MODELS% --met %TNAME%\met.txt --dir check-post-%TNAME%
+sbcheck.exe post --deals 50000 --pools 30-30,10-10,5-5,3-3,2-2 --engine equity --dets 64 --nodes 20000 --bidding learned --models %MODELS% --met %TNAME%\met.txt --dir check-post-%TNAME%
 echo.
 echo Stopped or finished. Results: check-post-%TNAME%\REPORT.md
 pause
