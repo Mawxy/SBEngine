@@ -8,10 +8,11 @@ set MODELS=
 if exist training\promoted\info.bin set MODELS=training\promoted
 if exist training2\promoted\info.bin set MODELS=training2\promoted
 if "%MODELS%"=="" (echo No trained models found in training\promoted or training2\promoted next to this file. & pause & exit /b 1)
-rem Newest equity table: table4 (fixed bidding) if built, else table2.
+rem Newest equity table: table5 (measured post value in bidding), else table4, else table2.
 set TNAME=
 if exist table2\met.txt set TNAME=table2
 if exist table4\met.txt set TNAME=table4
+if exist table5\met.txt set TNAME=table5
 if "%TNAME%"=="" (echo No equity table found. Run Build-Table.bat first. & pause & exit /b 1)
 echo Using %TNAME%\met.txt
 sbcheck.exe disagree --games 1000 --rollouts 8 --dets 64 --nodes 20000 --bidding learned --models %MODELS% --met %TNAME%\met.txt --dir check-disagree-%TNAME%

@@ -477,6 +477,26 @@ std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p, Search
     return out;
 }
 
+namespace {
+// Equity points the post is actually worth, given the search's raw estimate, at a smaller pool
+// of m chips. Knots from `sbcheck post`; straight lines between them.
+double post_calibration(int m, double raw) {
+    struct Knot {
+        int pool;
+        double a, b;
+    };
+    static const Knot k[] = {{2, -2.4, 0.81}, {3, -1.2, 0.69}, {5, 4.7, 0.50}, {10, 5.6, 0.48}, {30, 2.6, 0.50}};
+    constexpr int n = sizeof k / sizeof k[0];
+    if (m <= k[0].pool) return k[0].a + k[0].b * raw;
+    for (int i = 1; i < n; ++i)
+        if (m <= k[i].pool) {
+            const double t = static_cast<double>(m - k[i - 1].pool) / (k[i].pool - k[i - 1].pool);
+            return (k[i - 1].a + t * (k[i].a - k[i - 1].a)) + (k[i - 1].b + t * (k[i].b - k[i - 1].b)) * raw;
+        }
+    return k[n - 1].a + k[n - 1].b * raw;
+}
+}  // namespace
+
 BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
     if (v.phase() != Phase::Bidding) fail("analyze_bid: not bidding");
     const int me = v.me(), opp = v.opp();
@@ -615,15 +635,13 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         };
         const double gap0 = raw_win(0) - raw_concede(0);
         r.raw_lead_value = gap0;
-        double target = gap0 * p.bid_calibration;
-        if (p.bid_model) {
-            int idx[kBidInputs];
-            const int n = bid_features(v.my_hand(), idx);
-            // Chips to equity at these pools: the table's slope around a one-chip swing.
-            const int a = v.pool(me), o = v.pool(opp);
-            const double per_chip = 100.0 * (met_edge(a, o - 1, 2) - met_edge(a - 1, o, 2)) / 2;
-            target = p.bid_model->eval(idx, n) * per_chip;
-        }
+        // The search overrates the post (in every sampled deal both sides see all the tiles), and
+        // by how much depends on the score. Measured by `sbcheck post` (2026-11-07, 50,000 deals at
+        // 64 x 20000): each deal played with each side holding the post, against the search's own
+        // estimate beforehand. The best straight line actual = a + b x estimate, by the smaller pool.
+        // (The learned chip model is not used here: chips times a local slope misjudges the post late
+        // in the game, e.g. at 2-2 it gave 24 points against an actual 55.)
+        const double target = post_calibration(std::min(v.pool(me), v.pool(opp)), gap0);
         const double shift = (gap0 - target) / 2;
         win_at = [raw_win, shift](int b) { return raw_win(b) - shift; };
         concede_at = [raw_concede, shift](int b) { return raw_concede(b) + shift; };
