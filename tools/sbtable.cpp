@@ -1,6 +1,6 @@
 // sbtable: builds the match equity table (MET) from hands played at every score.
 //
-//   sbtable [--hands 60000] [--bids 40000] [--exact 0] [--rounds 2] [--dets 64] [--nodes 20000]
+//   sbtable [--hands 60000] [--bids 40000] [--exact 0] [--exact-min 150] [--rounds 2] [--dets 64] [--nodes 20000]
 //           [--models DIR] [--bidding learned|calibrated] [--met FILE] [--base FILE] [--dir table2]
 //           [--threads N] [--hours 0] [--seed 1]
 //   sbtable --bootstrap 100 [--dir table2] [--base FILE]
@@ -29,7 +29,11 @@
 // pays loop back to the same pools, which is solved by iteration. Every hand is used from both
 // players' sides.
 //
-// Late-game jockey states (smaller pool kExactHandsMax or less) are sensitive: bidding there
+// Real hands from every score: --exact N plays N full hands from exact start states, first
+// bringing every score up to --exact-min hands (base rows count), the rest where the result is
+// least certain. Each state's value blends the estimate from its own hands with the one borrowed
+// from nearby scores; how much each counts is measured from the data (see Blend). Older notes:
+// Late-game jockey states (smaller pool 8 or less) are sensitive: bidding there
 // runs up to what each side can afford, and play after it depends on how the lead was won.
 // --exact N plays N more full hands from exactly those states, more where the starting table
 // is least certain of the result. Once a state has
@@ -45,6 +49,7 @@
 // --bootstrap N: resample the latest round's hands N times and write <dir>/BOOTSTRAP.md.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -73,8 +78,8 @@ namespace {
 
 constexpr int P = kMetPool;
 constexpr int kExactBidsBelow = 15;  // bidding results only from the exact pools below this
-constexpr int kExactHandsMax = 8;    // jockey states with the smaller pool this or less get exact hands (--exact)
-constexpr int kMinExact = 150;       // exact hands needed before a state uses only its own hands
+
+
 
 // Stored row, seat 0's side. kind 'h' = full hand, 'e' = full hand at a late-game jockey
 // state (--exact; used exactly like 'h'), 'b' = bidding only.
@@ -155,7 +160,7 @@ struct Full {
 
 struct Data {
     std::vector<Bid> bids[P + 1][P + 1][2];     // by exact start pools and jockey (0 me, 1 opp)
-    std::vector<Full> full[P + 1][P + 1][2];    // whole hands by exact start pools and jockey
+    std::vector<Full> full[P + 1][P + 1][3];    // whole hands by exact start pools and jockey (2 = nobody)
     std::vector<int> play_at[P + 1][P + 1][3];  // indexes into plays, by play start pools and type
     std::vector<Play> plays;
 };
@@ -180,7 +185,7 @@ void add_row(const Row& r, Data& d) {
             d.bids[a][b][j].push_back(bd);
         }
         if (r.kind == 'b') continue;
-        if (j < 2) {
+        {
             Full f;
             f.cost_me = cme;
             f.cost_opp = copp;
@@ -204,13 +209,52 @@ void add_row(const Row& r, Data& d) {
     }
 }
 
+// Blending real hands with the estimate borrowed from nearby scores. Every state has two
+// estimates: from hands played at exactly its pools (unbiased, noisy with few hands) and from
+// bids at its pools plus play borrowed from nearby pools (steadier, but can be off, and off the
+// same way at neighbouring scores, as at 10-10). The borrowed estimate's error at a state is
+// estimated two ways and combined:
+//   - its neighbourhood's error: real hands minus borrowed, averaged over the states within 2 chips
+//     (thousands of hands, so little noise), and
+//   - its own: real hands minus borrowed at this state alone (n hands).
+// value = borrowed + (n x own error + n0 x neighbourhood error) / (n + n0). n0 = (spread of one
+// hand's result)^2 / (spread of a state's own error around its neighbourhood's)^2, measured from
+// the data in each band of scores (method of moments, net of noise). Real hands decide; the
+// borrowed estimate fills in where they are few.
+constexpr int kBands = 12;  // 6 bands of the smaller pool x (jockey, nobody)
+int band_of(int a, int b, int j) {
+    const int m = std::min(a, b);
+    const int k = m <= 3 ? 0 : m <= 6 ? 1 : m <= 10 ? 2 : m <= 15 ? 3 : m <= 22 ? 4 : 5;
+    return k * 2 + (j == 2 ? 1 : 0);
+}
+const char* band_name(int k) {
+    static const char* n[] = {"1-3", "4-6", "7-10", "11-15", "16-22", "23-30"};
+    return n[k / 2];
+}
+
+using Grid = std::array<double, (P + 1) * (P + 1) * 3>;
+inline size_t gi(int a, int b, int j) { return (static_cast<size_t>(a) * (P + 1) + b) * 3 + j; }
+
+struct Blend {
+    double n0[kBands];
+    Grid M{};  // neighbourhood error of the borrowed estimate (real minus borrowed)
+    Blend() { std::fill(n0, n0 + kBands, 1e12); }  // default: borrowed estimate only
+};
+
+struct BandStats {
+    double states = 0, hands = 0, correction = 0, tau = 0, sigma = 0, weight = 0;
+};
+
 struct Solved {
     MetTable t{};
     int min_play = 0, median_play = 0, min_bid = 0, median_bid = 0;
-    int exact_states = 0, late_states = 0, min_exact = 0;  // late-game jockey states using only their own hands
+    int exact_states = 0, late_states = 0, min_exact = 0;  // states with real hands; fewest real hands
+    BandStats band[kBands];
+    double n0[kBands] = {};
+    Grid R{}, N{}, VAR{};  // per state: real minus borrowed, real hands, one hand's variance
 };
 
-Solved solve(const std::vector<Row>& rows, int min_n = 40) {
+Solved solve(const std::vector<Row>& rows, const Blend& blend, int min_n = 40) {
     auto dp = std::make_unique<Data>();
     Data& d = *dp;
     for (const Row& r : rows) add_row(r, d);
@@ -267,16 +311,14 @@ Solved solve(const std::vector<Row>& rows, int min_n = 40) {
                 if (pa == a && pb == b) return v[h.nj];
                 return static_cast<double>(t.p[pa][pb][h.nj]);
             };
-            // Late-game jockey states with enough hands from exactly these pools: those hands alone.
-            bool use_full[2] = {false, false};
-            for (int j = 0; j < 2; ++j)
-                if (std::min(a, b) <= kExactHandsMax) {
-                    const int n = static_cast<int>(d.full[a][b][j].size());
-                    ++out.late_states;
-                    exact_counts.push_back(n);
-                    use_full[j] = n >= kMinExact;
-                    out.exact_states += use_full[j];
-                }
+            // Hands played from exactly these pools, and how much they count against the borrowed
+            // estimate (see Blend).
+            for (int j = 0; j < 3; ++j) {
+                const int n = static_cast<int>(d.full[a][b][j].size());
+                ++out.late_states;
+                exact_counts.push_back(n);
+                out.exact_states += n > 0;
+            }
             const auto full_value = [&](const Full& f, const double* v) {
                 int pa = a - f.cost_me, pb = b - f.cost_opp;
                 if (pa <= 0) return 0.0;
@@ -293,7 +335,8 @@ Solved solve(const std::vector<Row>& rows, int min_n = 40) {
                 return static_cast<double>(t.p[pa][pb][f.nj]);
             };
             // Unknowns: v[0..2] = V(me jockey), V(opp jockey), V(nobody); w[0..1] = W(I lead), W(opp leads).
-            double v[3] = {0.5, 0.5, 0.5}, w[2] = {0.5, 0.5};
+            // bv / ev: the borrowed and the exact estimate of each V, kept for the band statistics.
+            double v[3] = {0.5, 0.5, 0.5}, w[2] = {0.5, 0.5}, bv[3] = {0.5, 0.5, 0.5}, ev[3] = {0.5, 0.5, 0.5};
             for (int it = 0; it < 500; ++it) {
                 double nw[2], nv[3], diff = 0;
                 for (int ty = 0; ty < 3; ++ty) {
@@ -301,15 +344,10 @@ Solved solve(const std::vector<Row>& rows, int min_n = 40) {
                     for (int i : pick[ty]) sum += play_value(d.plays[i], v);
                     const double x = pick[ty].empty() ? 0.5 : sum / pick[ty].size();
                     if (ty < 2) nw[ty] = x;
-                    else nv[2] = x;
+                    else bv[2] = x;
                 }
                 for (int j = 0; j < 2; ++j) {
                     double sum = 0;
-                    if (use_full[j]) {
-                        for (const Full& f : d.full[a][b][j]) sum += full_value(f, v);
-                        nv[j] = sum / d.full[a][b][j].size();
-                        continue;
-                    }
                     for (const Bid* bd : bpick[j]) {
                         const int pa = a - bd->cost_me, pb = b - bd->cost_opp;
                         if (pa <= 0) sum += 0;
@@ -317,7 +355,19 @@ Solved solve(const std::vector<Row>& rows, int min_n = 40) {
                         else if (pa == a && pb == b) sum += nw[bd->lead];
                         else sum += W[pa][pb][bd->lead];
                     }
-                    nv[j] = bpick[j].empty() ? 0.5 : sum / bpick[j].size();
+                    bv[j] = bpick[j].empty() ? 0.5 : sum / bpick[j].size();
+                }
+                for (int j = 0; j < 3; ++j) {
+                    const auto& fs = d.full[a][b][j];
+                    if (fs.empty()) {
+                        nv[j] = std::clamp(bv[j] + blend.M[gi(a, b, j)], 0.0, 1.0);
+                        continue;
+                    }
+                    double sum = 0;
+                    for (const Full& f : fs) sum += full_value(f, v);
+                    ev[j] = sum / fs.size();
+                    const double n = static_cast<double>(fs.size()), n0 = blend.n0[band_of(a, b, j)];
+                    nv[j] = std::clamp(bv[j] + (n * (ev[j] - bv[j]) + n0 * blend.M[gi(a, b, j)]) / (n + n0), 0.0, 1.0);
                 }
                 for (int k = 0; k < 3; ++k) diff = std::max(diff, std::abs(nv[k] - v[k]));
                 for (int k = 0; k < 2; ++k) diff = std::max(diff, std::abs(nw[k] - w[k]));
@@ -328,6 +378,22 @@ Solved solve(const std::vector<Row>& rows, int min_n = 40) {
             for (int j = 0; j < 3; ++j) t.p[a][b][j] = static_cast<float>(v[j]);
             W[a][b][0] = static_cast<float>(w[0]);
             W[a][b][1] = static_cast<float>(w[1]);
+            // Per state: real minus borrowed, and the real hands' spread (for the blend weights).
+            for (int j = 0; j < 3; ++j) {
+                const auto& fs = d.full[a][b][j];
+                const int n = static_cast<int>(fs.size());
+                if (n < 2) continue;
+                double m = 0, m2 = 0;
+                for (const Full& f : fs) {
+                    const double x = full_value(f, v);
+                    m += x;
+                    m2 += x * x;
+                }
+                m /= n;
+                out.R[gi(a, b, j)] = ev[j] - bv[j];
+                out.N[gi(a, b, j)] = n;
+                out.VAR[gi(a, b, j)] = std::max(0.0, m2 / n - m * m) * n / (n - 1);
+            }
         }
     std::sort(play_counts.begin(), play_counts.end());
     std::sort(bid_counts.begin(), bid_counts.end());
@@ -340,20 +406,98 @@ Solved solve(const std::vector<Row>& rows, int min_n = 40) {
     return out;
 }
 
+// From one solve's per-state errors: the neighbourhood errors and the blend weights for the next.
+Blend next_blend(const Solved& s, BandStats* stats) {
+    Blend b;
+    struct Acc {
+        double states = 0, hands = 0, corr = 0, d2 = 0, noise = 0, var = 0;
+    } acc[kBands];
+    for (int a = 1; a <= P; ++a)
+        for (int bb = 1; bb <= P; ++bb)
+            for (int j = 0; j < 3; ++j) {
+                // Neighbourhood: same jockey state, within 2 chips each way, this state left out.
+                double sn = 0, sr = 0, sv = 0;
+                for (int x = std::max(1, a - 2); x <= std::min(P, a + 2); ++x)
+                    for (int y = std::max(1, bb - 2); y <= std::min(P, bb + 2); ++y) {
+                        if (x == a && y == bb) continue;
+                        const double n = s.N[gi(x, y, j)];
+                        if (n < 2) continue;
+                        sn += n;
+                        sr += n * s.R[gi(x, y, j)];
+                        sv += n * s.VAR[gi(x, y, j)];
+                    }
+                const double m = sn > 0 ? sr / sn : 0, m_noise = sn > 0 ? sv / (sn * sn) : 0;
+                b.M[gi(a, bb, j)] = m;
+                const double n = s.N[gi(a, bb, j)];
+                if (n < 20) continue;
+                Acc& q = acc[band_of(a, bb, j)];
+                const double d = s.R[gi(a, bb, j)] - m;
+                ++q.states;
+                q.hands += n;
+                q.corr += std::abs(m);
+                q.d2 += d * d;
+                q.noise += s.VAR[gi(a, bb, j)] / n + m_noise;
+                q.var += s.VAR[gi(a, bb, j)];
+            }
+    for (int k = 0; k < kBands; ++k) {
+        const Acc& q = acc[k];
+        BandStats& st = stats[k];
+        st = BandStats{};
+        if (q.states < 5) {
+            b.n0[k] = 100;
+            continue;
+        }
+        const double tau2 = std::max(0.0, (q.d2 - q.noise) / q.states), sig2 = q.var / q.states;
+        b.n0[k] = std::clamp(tau2 > 1e-8 ? sig2 / tau2 : 5000.0, 5.0, 5000.0);
+        st.states = q.states;
+        st.hands = q.hands;
+        st.correction = q.corr / q.states;
+        st.tau = std::sqrt(tau2);
+        st.sigma = std::sqrt(sig2);
+        st.weight = q.hands / q.states / (q.hands / q.states + b.n0[k]);
+    }
+    return b;
+}
+
+// Solve with the borrowed estimate alone, measure its errors against real hands, blend, and
+// measure again from the blended solve before the final one.
+Solved solve_blended(const std::vector<Row>& rows) {
+    BandStats stats[kBands];
+    Solved s = solve(rows, Blend{});
+    for (int pass = 0; pass < 2; ++pass) {
+        const Blend b = next_blend(s, stats);
+        s = solve(rows, b);
+        std::copy(b.n0, b.n0 + kBands, s.n0);
+    }
+    std::copy(stats, stats + kBands, s.band);
+    return s;
+}
+
 // Start states for full hands, weighted so every state's play window gets about as many
 // hands; low pools get more (their outcomes are closer to all or nothing).
 struct Sampler {
     std::vector<std::tuple<int, int, int>> states;  // pool0, pool1, jockey seat
     std::discrete_distribution<int> dist;
     std::vector<std::tuple<int, int, int>> bid_states;  // jockey states below kExactBidsBelow (one per mirrored pair)
-    std::vector<std::tuple<int, int, int>> exact_states;  // seat 0 jockey, smaller pool <= kExactHandsMax (covers seat 1 by mirroring)
+    // Every start state once, mirrored pairs counted once: (a, b, seat 0 jockey) also stands for
+    // (b, a, seat 1 jockey), and (a <= b, nobody) for (b, a, nobody).
+    std::vector<std::tuple<int, int, int>> exact_states;
     std::discrete_distribution<int> exact_dist;
-    // Late-game hands go where the result is least certain (Neyman allocation): a state the
-    // starting table puts near 50% gets the most, a near-certain one fewer (but never none).
+    int entry_of(int p0, int p1, int jockey) const {
+        if (jockey == 1) std::swap(p0, p1);
+        if (jockey < 0 && p0 > p1) std::swap(p0, p1);
+        for (size_t i = 0; i < exact_states.size(); ++i) {
+            const auto& [a, b, j] = exact_states[i];
+            if (a == p0 && b == p1 && (j < 0) == (jockey < 0)) return static_cast<int>(i);
+        }
+        return -1;
+    }
+    // Beyond each state's minimum, hands go where the result is least certain (Neyman allocation):
+    // a state the starting table puts near 50% gets the most, a near-certain one fewer.
     void weight_exact(const MetTable* t) {
         std::vector<double> w;
         for (auto& [a, b, j] : exact_states) {
-            const double v = t ? t->p[a][b][0] : 0.5;
+            const double v = t ? t->p[a][b][j < 0 ? 2 : 0] : 0.5;
             w.push_back(std::max(0.15, std::sqrt(std::max(0.0, v * (1 - v))) / 0.5));
         }
         exact_dist = std::discrete_distribution<int>(w.begin(), w.end());
@@ -366,7 +510,7 @@ struct Sampler {
                     states.push_back({a, b, j});
                     w.push_back((std::min(a, b) <= 10 ? 2.5 : 1.0) / ((reach(a) + 1) * (reach(b) + 1)));
                     // (a, b, seat 0 jockey) mirrors (b, a, seat 1 jockey): list each pair once.
-                    if (j == 0 && std::min(a, b) <= kExactHandsMax) exact_states.push_back({a, b, 0});
+                    if (j == 0 || (j == -1 && a <= b)) exact_states.push_back({a, b, j});
                     if (j == 0 && std::min(a, b) < kExactBidsBelow) {
                         bid_states.push_back({a, b, 0});
                         bid_states.push_back({a, b, 1});
@@ -460,6 +604,8 @@ struct RoundInfo {
     int exact_states = 0, late_states = 0, min_exact = 0;
     double change_mean = -1, change_max = -1;  // vs the table the round played with
     MetTable t{};
+    BandStats band[kBands];
+    double n0[kBands] = {};
 };
 
 void write_report(const fs::path& dir, const MetTable& first, const std::vector<RoundInfo>& rounds, const std::string& settings) {
@@ -469,10 +615,11 @@ void write_report(const fs::path& dir, const MetTable& first, const std::vector<
       << " chips) from start states spread over every score with the equity engine, then solves the table by backward "
          "induction. Bidding results come from the exact pools; play from the same or slightly bigger pools. Round k+1 plays "
          "with round k's table. Change is how far each cell moved from the table the round played with, in win % points.\n\n"
-      << "Late-game jockey states (smaller pool " << kExactHandsMax << " or less) with at least " << kMinExact
-      << " hands from exactly their pools use only those hands.\n\n"
-      << "| round | hands | bidding-only | late-game hands | play samples per state (fewest / median) | bidding samples per state "
-         "(fewest / median) | late-game states on exact hands (fewest hands) | mean change | largest change |\n"
+      << "Every state also has hands played from exactly its pools. Its value blends the two: the borrowed estimate plus "
+         "(real-hands estimate - borrowed) x n / (n + n0), where n is its real hands and n0 is measured from the data (see "
+         "below).\n\n"
+      << "| round | hands | bidding-only | exact-score hands | play samples per state (fewest / median) | bidding samples per state "
+         "(fewest / median) | states with real hands (fewest) | mean change | largest change |\n"
          "|---|---|---|---|---|---|---|---|---|\n";
     for (size_t k = 0; k < rounds.size(); ++k) {
         const RoundInfo& r = rounds[k];
@@ -482,6 +629,23 @@ void write_report(const fs::path& dir, const MetTable& first, const std::vector<
     }
     if (rounds.empty()) return;
     const MetTable& t = rounds.back().t;
+    {
+        const RoundInfo& r = rounds.back();
+        o << "\n## Real hands vs the borrowed estimate\n\n"
+          << "For each band of scores (by the smaller pool): the average correction real hands make to the borrowed estimate "
+             "(from each state's neighbourhood), how far a state's own real hands still differ from its neighbourhood's beyond "
+             "noise, how much one hand's result varies, the n0 that follows, and the share of a typical state's value its own "
+             "hands decide. Win % points.\n\n"
+          << "| smaller pool | jockey | states | real hands per state | correction | own difference | one hand varies by | n0 | own "
+             "hands decide |\n|---|---|---|---|---|---|---|---|---|\n";
+        for (int k = 0; k < kBands; ++k) {
+            const BandStats& b = r.band[k];
+            o << "| " << band_name(k) << " | " << (k % 2 ? "nobody" : "someone") << " | " << static_cast<long long>(b.states) << " | "
+              << (b.states ? fmt("%.0f", b.hands / b.states) : std::string("")) << " | " << fmt("%.1f", 100 * b.correction) << " | "
+              << fmt("%.1f", 100 * b.tau) << " | " << fmt("%.0f", 100 * b.sigma) << " | " << fmt("%.0f", r.n0[k]) << " | "
+              << (b.states ? fmt("%.0f%%", 100 * b.weight) : std::string("")) << " |\n";
+        }
+    }
     o << "\n## Starting table vs new, at the rollout states\n\nStarting: the table the first round played with. Win % for the "
          "side with the first pool.\n\n| state | jockey | starting | new | new - starting |\n|---|---|---|---|---|\n";
     const char* jn[] = {"me", "opponent", "nobody"};
@@ -560,7 +724,7 @@ int bootstrap(const fs::path& dir, int samples, int threads, const std::vector<R
                 std::uniform_int_distribution<size_t> pick(0, rows.size() - 1);
                 std::vector<Row> rs(rows.size());
                 for (auto& r : rs) r = rows[pick(rng)];
-                const Solved sv = solve(rs);
+                const Solved sv = solve_blended(rs);
                 const float* f = &sv.t.p[0][0][0];
                 std::lock_guard<std::mutex> lk(mu);
                 for (size_t i = 0; i < sum.size(); ++i) {
@@ -615,6 +779,7 @@ int main(int argc, char** argv) {
     const int target_h = std::max(0, std::atoi(get("hands", "60000").c_str()));
     const int target_b = std::max(0, std::atoi(get("bids", "40000").c_str()));
     const int target_e = std::max(0, std::atoi(get("exact", "0").c_str()));
+    const int exact_min = std::max(0, std::atoi(get("exact-min", "150").c_str()));
     const int rounds = std::max(1, std::atoi(get("rounds", "2").c_str()));
     const int dets = std::atoi(get("dets", "64").c_str());
     const long long nodes = std::atoll(get("nodes", "20000").c_str());
@@ -636,7 +801,7 @@ int main(int argc, char** argv) {
     const std::string settings = std::to_string(dets) + "x" + std::to_string(nodes) + ", bidding " + (learned ? "learned" : "calibrated") +
                                  ", models " + models_line + ", seed " + std::to_string(seed) + ", " + std::to_string(target_h) +
                                  " hands, " + std::to_string(target_b) + " bidding-only deals and " + std::to_string(target_e) +
-                                 " late-game hands per round" +
+                                 " exact-score hands (at least " + std::to_string(exact_min) + " per score) per round" +
                                  (base_file.empty() ? "" : ", plus " + std::to_string(base_rows.size()) + " rows from " + base_file);
 
     // The table the first round plays with (built-in, --models met.txt, or --met).
@@ -646,7 +811,7 @@ int main(int argc, char** argv) {
     std::vector<RoundInfo> info;
     const auto t0 = Clock::now();
     const auto out_of_time = [&] { return hours > 0 && std::chrono::duration<double>(Clock::now() - t0).count() > hours * 3600; };
-    std::printf("sbtable: %d rounds of %d hands + %d bidding-only deals + %d late-game hands, %d threads, %d x %lld\nmodels: %s\n"
+    std::printf("sbtable: %d rounds of %d hands + %d bidding-only deals + %d exact-score hands, %d threads, %d x %lld\nmodels: %s\n"
                 "%sFolder: %s\n",
                 rounds, target_h, target_b, target_e, threads, dets, nodes, models_line.c_str(),
                 base_file.empty() ? "" : ("base: " + std::to_string(base_rows.size()) + " rows from " + base_file + "\n").c_str(),
@@ -672,7 +837,7 @@ int main(int argc, char** argv) {
         int have_h, have_b, have_e;
         count(read_rows(csv), have_h, have_b, have_e);
         if (have_h < target_h || have_b < target_b || have_e < target_e) {
-            std::printf("round %d: %d of %d hands, %d of %d bidding-only deals, %d of %d late-game hands done\n", k, have_h, target_h,
+            std::printf("round %d: %d of %d hands, %d of %d bidding-only deals, %d of %d exact-score hands done\n", k, have_h, target_h,
                         have_b, target_b, have_e, target_e);
             std::fflush(stdout);
             std::ofstream out(csv, std::ios::app);
@@ -682,6 +847,28 @@ int main(int argc, char** argv) {
             const double cost[3] = {1.0, 0.3, 1.0};  // rough time per deal, for the estimate of time left
             int since = 0;
             std::atomic<long long> next_bid{have_b};
+            // Exact-score hands: first bring every score up to exact_min hands (counting the base
+            // rows and this round's), in a shuffled order; the rest go by Neyman allocation.
+            std::vector<int> queue;
+            {
+                std::vector<int> have(sampler.exact_states.size(), 0);
+                const auto tally = [&](const std::vector<Row>& rs) {
+                    for (const Row& r : rs)
+                        if (r.kind != 'b') {
+                            const int i = sampler.entry_of(r.pool0, r.pool1, r.jockey);
+                            if (i >= 0) ++have[static_cast<size_t>(i)];
+                        }
+                };
+                tally(base_rows);
+                tally(read_rows(csv));
+                for (size_t i = 0; i < have.size(); ++i)
+                    for (int c = have[i]; c < exact_min; ++c) queue.push_back(static_cast<int>(i));
+                std::mt19937_64 qr(mix(seed + static_cast<uint64_t>(k)));
+                std::shuffle(queue.begin(), queue.end(), qr);
+                std::printf("round %d: %zu exact-score hands needed to bring every score to %d\n", k, queue.size(), exact_min);
+                std::fflush(stdout);
+            }
+            std::atomic<long long> next_exact{0};
             const auto tr = Clock::now();
             const double work0 = cost[0] * (target_h - have_h) + cost[1] * (target_b - have_b) + cost[2] * (target_e - have_e);
             std::vector<std::thread> ts;
@@ -706,8 +893,10 @@ int main(int argc, char** argv) {
                             const auto& s = sampler.bid_states[static_cast<size_t>(next_bid++ % sampler.bid_states.size())];
                             r = play('b', std::get<0>(s), std::get<1>(s), std::get<2>(s), sp, rng);
                         } else if (kind_i == 2) {
+                            const long long qi = next_exact++;
                             std::discrete_distribution<int> ed = sampler.exact_dist;
-                            const auto& s = sampler.exact_states[static_cast<size_t>(ed(rng))];
+                            const int ei = qi < static_cast<long long>(queue.size()) ? queue[static_cast<size_t>(qi)] : ed(rng);
+                            const auto& s = sampler.exact_states[static_cast<size_t>(ei)];
                             r = play('e', std::get<0>(s), std::get<1>(s), std::get<2>(s), sp, rng);
                         } else {
                             const auto [p0, p1, j] = sampler.states[static_cast<size_t>(dist(rng))];
@@ -738,7 +927,7 @@ int main(int argc, char** argv) {
         }
         std::vector<Row> rows = read_rows(csv);
         rows.insert(rows.end(), base_rows.begin(), base_rows.end());
-        const Solved sv = solve(rows);
+        const Solved sv = solve_blended(rows);
         round_t[k] = sv.t;
         RoundInfo ri;
         ri.hands = have_h;
@@ -751,6 +940,8 @@ int main(int argc, char** argv) {
         ri.exact_states = sv.exact_states;
         ri.late_states = sv.late_states;
         ri.min_exact = sv.min_exact;
+        std::copy(sv.band, sv.band + kBands, ri.band);
+        std::copy(sv.n0, sv.n0 + kBands, ri.n0);
         ri.change_mean = mean_abs_diff(sv.t, played_with, &ri.change_max);
         ri.t = sv.t;
         info.push_back(ri);
