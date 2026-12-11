@@ -115,7 +115,7 @@ function haviChoose(H, st, opts = {}) {
     });
     const best = haviRunSearch(H, state, limitMs, true);
     const want = best && best.type === "BID" ? Math.min(best.amount, st.bid.maxMe) : 0;
-    if (want > current) return "b" + want;
+    if (want > current) return "b" + want * 5;  // engine bids are typed in points
     return st.bid.by ? "a" : "b0";
   }
 
