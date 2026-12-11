@@ -11,7 +11,8 @@
 //
 // --param      jockey_value (chips credited for going out), win_value, bid_calibration, or
 //              equity (1 = play and bid by game equity from the match equity table, 0 = chips;
-//              e.g. --param equity --values 0,1 --baseline 0 tests equity against chips)
+//              e.g. --param equity --values 0,1 --baseline 0 tests equity against chips), or
+//              open_on_parity (1 = open at 2 when the walk-away is even, 0 = always open at 1)
 // --bidding    calibrated (default): bids come from the search, so jockey_value affects them.
 //              learned: the trained bidding model, which ignores jockey_value in bidding.
 // --models     folder with eval.bin / bid.bin / info.bin; omit for the untrained engine
@@ -211,8 +212,9 @@ void set_param(SearchParams& p, const std::string& name, double x) {
     else if (name == "win_value") p.win_value = x;
     else if (name == "bid_calibration") p.bid_calibration = x;
     else if (name == "equity") p.equity = x != 0;
+    else if (name == "open_on_parity") p.open_on_parity = x != 0;
     else {
-        std::fprintf(stderr, "unknown --param %s (use jockey_value, win_value, bid_calibration or equity)\n", name.c_str());
+        std::fprintf(stderr, "unknown --param %s (use jockey_value, win_value, bid_calibration, equity or open_on_parity)\n", name.c_str());
         std::exit(1);
     }
 }

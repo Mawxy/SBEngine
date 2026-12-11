@@ -35,6 +35,23 @@
 //   what it was actually worth gives the right bidding correction at each score.
 //   results.csv keeps both hands of every deal for later fitting.
 //
+//   sbcheck bids     [--deals 30] [--pools 1,2,3,4,5,6,8,10,12] [--big 20,30] [--engine equity|chips]
+//                    [--dets 32] [--nodes 20000] [--cont-dets 8] [--cont-nodes 3000] [--models DIR]
+//                    [--met FILE] [--dir check-bids] [--threads N] [--seed 1] [--resume 1]
+//
+// bids: the bid audit. Does the engine ever make a bid that an alternative clearly beats? Run it
+//   before any table build or sweep: a few minutes, because it only looks late in the game, where
+//   a price is a large share of a pool and games end in a hand or two. For every pair of pools
+//   from --pools, and each of those against each pool in --big, with either side as jockey, it
+//   deals --deals hands and lets the engine bid at full strength (--dets x --nodes). At every
+//   bidding decision it also tries the nearest other actions (accept instead of raising, raise
+//   instead of accepting, open lower, open higher, pass) and plays each one out to the END OF
+//   THE GAME, same deal and same later deals. The play-outs use a quicker engine on both sides
+//   (--cont-dets x --cont-nodes): they only have to be the same for both actions. It knows
+//   nothing about how the engine values a bid, so it catches a blunder whatever its cause. The
+//   report says PASS or FAIL and lists the worst cases. Every run starts from nothing, so the
+//   result always belongs to the build that ran it (--resume 1 carries on a stopped run).
+//
 // --met FILE uses that match equity table (from sbtable) for play and for the comparison.
 // Both modes write results.csv (resumable: run the same command again to continue) and
 // REPORT.md in --dir. Stop any time.
@@ -54,6 +71,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "../src/met.h"
@@ -802,12 +820,314 @@ int run_post(std::map<std::string, std::string>& a) {
     report(true);
     return 0;
 }
+// ---------------------------------------------------------------- bids
+
+int run_bids(std::map<std::string, std::string>& a) {
+    const auto get = [&](const char* k, const std::string& d) { return a.count(k) ? a[k] : d; };
+    const int deals = std::max(1, std::atoi(get("deals", "30").c_str()));
+    const bool equity = get("engine", "equity") != "chips";
+    const int dets = std::atoi(get("dets", "32").c_str());
+    const long long nodes = std::atoll(get("nodes", "20000").c_str());
+    const int cdets = std::atoi(get("cont-dets", "8").c_str());
+    const long long cnodes = std::atoll(get("cont-nodes", "3000").c_str());
+    const std::string models_dir = get("models", "");
+    const std::string dir = get("dir", "check-bids");
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    const int threads = std::max(1, std::atoi(get("threads", std::to_string(std::max(1, hw - 1))).c_str()));
+    const uint64_t seed = std::strtoull(get("seed", "1").c_str(), nullptr, 10);
+    const auto list = [&](const char* k, const char* d) {
+        std::vector<int> out;
+        std::stringstream ss(get(k, d));
+        for (std::string x; std::getline(ss, x, ',');)
+            if (const int v = std::atoi(x.c_str()); v >= 1 && v <= 30) out.push_back(v);
+        return out;
+    };
+    const std::vector<int> pools = list("pools", "1,2,3,4,5,6,8,10,12"), big = list("big", "20,30");
+    // Every pair of the late-game pools (once: a-b with seat 0 jockey is b-a with seat 1 jockey),
+    // and each of them against the big pools, either seat as jockey.
+    struct BState {
+        int p0, p1, jockey;
+    };
+    std::vector<BState> states;
+    for (size_t i = 0; i < pools.size(); ++i) {
+        for (size_t j = i; j < pools.size(); ++j) {
+            states.push_back({pools[i], pools[j], 0});
+            if (j != i) states.push_back({pools[i], pools[j], 1});
+        }
+        for (int b : big)
+            for (int j = 0; j < 2; ++j) states.push_back({pools[i], b, j});
+    }
+
+    const std::string models_line = (models_dir.empty() ? "none (untrained)" : load_models_from(models_dir)) + load_met_arg(a);
+    fs::create_directories(dir);
+    const std::string csv = dir + "/results.csv", dcsv = dir + "/done.csv";
+    const std::string settings = std::string("bids, engine ") + (equity ? "equity" : "chips") + ", " + std::to_string(dets) + "x" +
+                                 std::to_string(nodes) + ", play-outs at " + std::to_string(cdets) + "x" + std::to_string(cnodes) +
+                                 ", models " + models_line + ", seed " + std::to_string(seed);
+    // A gate must test the build in front of it: start from nothing unless told to carry on.
+    if (get("resume", "0") != "1") {
+        std::ofstream(csv, std::ios::trunc);
+        std::ofstream(dcsv, std::ios::trunc);
+    }
+    if (!open_results(csv, settings, "my_pool,opp_pool,role,faced_bid,chosen,alternative,what,chosen_won,alt_won") ||
+        !open_results(dcsv, settings, "state,deal"))
+        return 1;
+    const SearchParams P = make_params(dets, nodes, equity, true), PC = make_params(cdets, cnodes, equity, true);
+
+    struct Row {
+        int my_pool, opp_pool;
+        std::string role, what;
+        int cw, aw;
+    };
+    std::vector<Row> rows;
+    std::set<std::pair<int, int>> done;
+    {
+        std::ifstream in(dcsv);
+        for (std::string line; std::getline(in, line);) {
+            int s, d;
+            if (std::sscanf(line.c_str(), "%d,%d", &s, &d) == 2) done.insert({s, d});
+        }
+        std::ifstream rin(csv);
+        for (std::string line; std::getline(rin, line);) {
+            if (line.empty() || line[0] == '#' || line[0] == 'm') continue;
+            std::vector<std::string> f;
+            std::stringstream ls(line);
+            for (std::string x; std::getline(ls, x, ',');) f.push_back(x);
+            if (f.size() != 9) continue;
+            rows.push_back({std::atoi(f[0].c_str()), std::atoi(f[1].c_str()), f[2], f[6], std::atoi(f[7].c_str()), std::atoi(f[8].c_str())});
+        }
+    }
+
+    const auto bid_name = [](const Action& x) { return x.kind == Action::Accept ? std::string("accept") : "bid " + std::to_string(x.bid); };
+    // Play one action, then the rest of the game with the quicker engine on both sides. Returns the winner.
+    const auto finish = [&](Table t, std::mt19937_64 deal_rng, const Action& first, uint64_t s0) {
+        t.act(first);
+        for (int guard = 0; guard < 200000 && t.g.phase() != Phase::GameOver; ++guard) {
+            if (t.g.phase() == Phase::HandOver) {
+                t.next_hand(deal_rng);
+                continue;
+            }
+            t.act(decide(t, PC, mix(++s0)));
+        }
+        return t.g.phase() == Phase::GameOver ? t.g.winner() : -1;
+    };
+
+    std::mutex mu;
+    std::ofstream out(csv, std::ios::app), dout(dcsv, std::ios::app);
+    const long long total = static_cast<long long>(states.size()) * deals;
+    std::atomic<long long> next{0};
+    std::atomic<long long> finished{static_cast<long long>(done.size())};
+    const auto t0 = Clock::now();
+    std::printf("sbcheck bids: %zu scores x %d deals, %s engine, %d threads, %d x %lld\nmodels: %s\n%zu deals already done. Folder: %s\n",
+                states.size(), deals, equity ? "equity" : "chip", threads, dets, nodes, models_line.c_str(), done.size(), dir.c_str());
+    std::fflush(stdout);
+
+    const auto write_report = [&](bool final) {
+        // Groups: the mover's pool, the other pool, the mover's role, what was tried instead.
+        struct G {
+            long long n = 0, cw = 0, aw = 0;
+            double sq = 0;
+        };
+        std::map<std::tuple<int, int, std::string, std::string>, G> by_state;
+        std::map<std::pair<std::string, std::string>, G> pooled;
+        std::map<std::tuple<int, std::string, std::string>, G> by_pool;
+        for (const Row& r : rows) {
+            for (G* g : {&by_state[{r.my_pool, r.opp_pool, r.role, r.what}], &pooled[{r.role, r.what}], &by_pool[{r.my_pool, r.role, r.what}]}) {
+                ++g->n;
+                g->cw += r.cw;
+                g->aw += r.aw;
+                g->sq += (r.aw - r.cw) * (r.aw - r.cw);
+            }
+        }
+        const auto diff = [](const G& g) { return g.n ? static_cast<double>(g.aw - g.cw) / g.n : 0.0; };
+        const auto se = [&](const G& g) {
+            if (g.n < 2) return 1.0;
+            const double m = diff(g);
+            return std::sqrt(std::max(1e-9, g.sq / g.n - m * m) / g.n);
+        };
+        struct Flag {
+            double z, d;
+            std::string text;
+        };
+        // The more scores are tested, the more of them cross any fixed line by luck. The line for one
+        // score is set so that about half a score in the whole run would cross it by luck (never below 2.5).
+        long long cells = 0;
+        for (const auto& [k, g] : by_state) cells += g.n >= 12;
+        const auto upper_z = [](double p) {  // z with one-sided tail p
+            double lo = 0, hi = 8;
+            for (int i = 0; i < 60; ++i) {
+                const double m = (lo + hi) / 2;
+                (0.5 * std::erfc(m / std::sqrt(2.0)) > p ? lo : hi) = m;
+            }
+            return (lo + hi) / 2;
+        };
+        const double zline = std::max(2.5, upper_z(0.5 / static_cast<double>(std::max(1LL, cells))));
+        long long watch = 0;
+        std::vector<Flag> all, bad;
+        for (const auto& [k, g] : by_state) {
+            const double d = diff(g), z = d / std::max(se(g), 0.5 / g.n);
+            char b[300];
+            std::snprintf(b, sizeof b, "| %d-%d | %s | %s | %lld | %.0f | %.0f | %+.0f | %.1f |", std::get<0>(k), std::get<1>(k), std::get<2>(k).c_str(),
+                          std::get<3>(k).c_str(), g.n, 100.0 * g.cw / g.n, 100.0 * g.aw / g.n, 100 * d, z);
+            all.push_back({z, d, b});
+            if (g.n >= 12 && z >= 2.5) ++watch;
+            if (g.n >= 12 && d >= 0.10 && z >= zline) bad.push_back({z, d, b});
+        }
+        // The mover's chips, over every opponent pool: enough decisions to see a leak of a few points.
+        std::vector<Flag> pall, plbad;
+        for (const auto& [k, g] : by_pool) {
+            const double d = diff(g), z = d / std::max(se(g), 0.5 / g.n);
+            char b[300];
+            std::snprintf(b, sizeof b, "| %d | %s | %s | %lld | %.1f | %.1f | %+.1f | %.1f | %.1f |", std::get<0>(k), std::get<1>(k).c_str(),
+                          std::get<2>(k).c_str(), g.n, 100.0 * g.cw / g.n, 100.0 * g.aw / g.n, 100 * d, 100 * se(g), z);
+            pall.push_back({z, d, b});
+            if (g.n >= 100 && d >= 0.03 && z >= 3.5) plbad.push_back({z, d, b});
+        }
+        std::vector<Flag> pbad;
+        std::string ptable;
+        for (const auto& [k, g] : pooled) {
+            const double d = diff(g), z = d / std::max(se(g), 0.5 / g.n);
+            char b[300];
+            std::snprintf(b, sizeof b, "| %s | %s | %lld | %.1f | %.1f | %+.1f | %.1f |", k.first.c_str(), k.second.c_str(), g.n, 100.0 * g.cw / g.n,
+                          100.0 * g.aw / g.n, 100 * d, 100 * se(g));
+            ptable += std::string(b) + "\n";
+            if (g.n >= 100 && d >= 0.02 && z >= 3.0) pbad.push_back({z, d, b});
+        }
+        std::sort(all.begin(), all.end(), [](const Flag& x, const Flag& y) { return x.z > y.z; });
+        std::sort(bad.begin(), bad.end(), [](const Flag& x, const Flag& y) { return x.z > y.z; });
+        std::ofstream o(dir + "/REPORT.md");
+        o << "# Bid audit\n\n";
+        const bool ok = bad.empty() && pbad.empty() && plbad.empty();
+        o << (ok ? "**PASS**" : "**FAIL**") << (final ? "" : " (so far, still running)") << ": "
+          << bad.size() << " score(s) where another bid clearly beats the engine's, " << plbad.size()
+          << " chip count(s) where a kind of decision loses, " << pbad.size() << " kind(s) of decision that lose overall.\n\n";
+        o << "Settings: " << settings << ". " << finished.load() << " of " << total << " deals, " << rows.size() << " comparisons.\n\n";
+        o << "At every bidding decision the engine's action and the nearest other actions are each played out to the end of the game "
+             "by a quicker engine on both sides, on the same deals. Win % is for the player making the decision. A score fails when the other "
+             "action wins at least 10 points more over at least 12 decisions and the gap is ";
+        {
+            char zb[200];
+            std::snprintf(zb, sizeof zb, "%.1f standard errors or more (the line rises with the number of scores tested, %lld here, so that luck alone "
+                          "puts about half a score over it in a whole run)", zline, cells);
+            o << zb;
+        }
+        o << "; a kind of decision at one chip count fails when it loses 3 points or more over at least 100 decisions at 3.5 standard errors; a kind of "
+             "decision fails when it loses 2 points or more over all scores at 3 standard errors.\n\n";
+        {
+            char wb[200];
+            std::snprintf(wb, sizeof wb, "Scores at 2.5 standard errors or more: %lld. Luck alone gives about %.1f.\n\n", watch, 0.0062 * static_cast<double>(cells));
+            o << wb;
+        }
+        const char* head = "| score (mover-other) | mover is | tried instead | decisions | engine's bid wins % | other wins % | other - engine | z |\n|---|---|---|---|---|---|---|---|\n";
+        if (!bad.empty()) {
+            o << "## Failing scores\n\n" << head;
+            for (const Flag& f : bad) o << f.text << "\n";
+            o << "\n";
+        }
+        if (!pbad.empty()) {
+            o << "## Failing kinds of decision\n\n| mover is | tried instead | decisions | engine's bid wins % | other wins % | other - engine | se |\n|---|---|---|---|---|---|---|\n";
+            for (const Flag& f : pbad) o << f.text << "\n";
+            o << "\n";
+        }
+        const char* phead = "| mover's chips | mover is | tried instead | decisions | engine's bid wins % | other wins % | other - engine | se | z |\n|---|---|---|---|---|---|---|---|---|\n";
+        if (!plbad.empty()) {
+            std::sort(plbad.begin(), plbad.end(), [](const Flag& x, const Flag& y) { return x.z > y.z; });
+            o << "## Failing chip counts\n\n" << phead;
+            for (const Flag& f : plbad) o << f.text << "\n";
+            o << "\n";
+        }
+        o << "## All scores together\n\n| mover is | tried instead | decisions | engine's bid wins % | other wins % | other - engine | se |\n|---|---|---|---|---|---|---|\n"
+          << ptable << "\nA negative difference means the engine's bid was the better one.\n\n";
+        o << "## Closest calls by score (the 15 where the other action did best)\n\n" << head;
+        for (size_t i = 0; i < all.size() && i < 15; ++i) o << all[i].text << "\n";
+        o << "\n## By the mover's chips (every opponent pool together)\n\n" << phead;
+        for (const Flag& f : pall) o << f.text << "\n";
+        o << "\nEvery comparison: `results.csv`.\n";
+        return ok;
+    };
+
+    std::vector<std::thread> ts;
+    for (int t = 0; t < threads; ++t)
+        ts.emplace_back([&] {
+            for (;;) {
+                const long long k = next++;
+                if (k >= total) return;
+                const int si = static_cast<int>(k % static_cast<long long>(states.size()));
+                const int di = static_cast<int>(k / static_cast<long long>(states.size()));
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (done.count({si, di})) continue;
+                }
+                const BState& st = states[static_cast<size_t>(si)];
+                const uint64_t deal_seed = mix(seed * 0xB1D5ull + static_cast<uint64_t>(si) * 1000003ull + static_cast<uint64_t>(di));
+                std::mt19937_64 deal_rng(deal_seed);
+                Table tb;
+                tb.start(deal_rng, st.p0, st.p1, st.jockey);
+                std::vector<std::string> lines;
+                std::vector<Row> mine;
+                uint64_t ks = mix(deal_seed ^ 0xA0D17ull);
+                for (int node = 0; node < 64 && tb.g.phase() == Phase::Bidding; ++node) {
+                    const int w = tb.g.to_move();
+                    const View& v = tb.v[w];
+                    const Action chosen = decide(tb, P, mix(ks + static_cast<uint64_t>(node)));
+                    const auto can = [&](int b) {
+                        const int c = v.bid_cost(w, b);
+                        return b <= v.max_bid(w) && !(c > 0 && c >= v.pool(w));
+                    };
+                    std::vector<std::pair<Action, std::string>> alts;
+                    if (v.high_bidder() < 0) {
+                        const int x = chosen.bid;
+                        if (x >= 1) alts.push_back({Action::make_bid(0), "pass instead of opening"});
+                        if (x >= 2) alts.push_back({Action::make_bid(x - 1), "open 1 lower"});
+                        if (can(x + 1)) alts.push_back({Action::make_bid(x + 1), x == 0 ? "open at 1 instead of passing" : "open 1 higher"});
+                    } else if (chosen.kind == Action::Accept) {
+                        if (can(v.current_bid() + 1)) alts.push_back({Action::make_bid(v.current_bid() + 1), "raise instead of accepting"});
+                    } else {
+                        alts.push_back({Action::accept(), "accept instead of raising"});
+                    }
+                    if (!alts.empty()) {
+                        const uint64_t s0 = ks + 1000ull * static_cast<uint64_t>(node + 1);
+                        const int wc = finish(tb, deal_rng, chosen, s0);
+                        for (const auto& [alt, what] : alts) {
+                            const int wa = finish(tb, deal_rng, alt, s0);
+                            if (wc < 0 || wa < 0) continue;
+                            const std::string role = tb.g.jockey() == w ? "jockey" : "opener";
+                            mine.push_back({tb.g.pool(w), tb.g.pool(1 - w), role, what, wc == w, wa == w});
+                            lines.push_back(std::to_string(tb.g.pool(w)) + "," + std::to_string(tb.g.pool(1 - w)) + "," + role + "," +
+                                            std::to_string(v.high_bidder() < 0 ? -1 : v.current_bid()) + "," + bid_name(chosen) + "," + bid_name(alt) + "," +
+                                            what + "," + std::to_string(wc == w) + "," + std::to_string(wa == w));
+                        }
+                    }
+                    tb.act(chosen);
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                for (const auto& l : lines) out << l << '\n';
+                out.flush();
+                dout << si << ',' << di << '\n';
+                dout.flush();
+                done.insert({si, di});
+                for (const Row& r : mine) rows.push_back(r);
+                const long long f = ++finished;
+                if (f % 50 == 0 || f == total) {
+                    write_report(false);
+                    const double mins = std::chrono::duration<double>(Clock::now() - t0).count() / 60;
+                    std::printf("%lld of %lld deals (%.1f min)\n", f, total, mins);
+                    std::fflush(stdout);
+                }
+            }
+        });
+    for (auto& th : ts) th.join();
+    const bool pass = write_report(true);
+    std::printf("%s. Report: %s/REPORT.md\n", pass ? "PASS" : "FAIL", dir.c_str());
+    return pass ? 0 : 2;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
-    if (mode != "rollout" && mode != "disagree" && mode != "post") {
-        std::fprintf(stderr, "usage: sbcheck rollout|disagree|post [--option value ...] (see the top of tools/sbcheck.cpp)\n");
+    if (mode != "rollout" && mode != "disagree" && mode != "post" && mode != "bids") {
+        std::fprintf(stderr, "usage: sbcheck rollout|disagree|post|bids [--option value ...] (see the top of tools/sbcheck.cpp)\n");
         return 1;
     }
     std::map<std::string, std::string> a;
@@ -816,5 +1136,5 @@ int main(int argc, char** argv) {
         if (k.rfind("--", 0) == 0) k = k.substr(2);
         a[k] = argv[i + 1];
     }
-    return mode == "rollout" ? run_rollout(a) : mode == "disagree" ? run_disagree(a) : run_post(a);
+    return mode == "rollout" ? run_rollout(a) : mode == "disagree" ? run_disagree(a) : mode == "bids" ? run_bids(a) : run_post(a);
 }
