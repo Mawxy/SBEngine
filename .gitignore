@@ -18,3 +18,12 @@ desktop/training/
 .vs/
 .DS_Store
 Thumbs.db
+# Run data next to the exes in desktop/ (moved in from the old package folder, 2026-12-05)
+desktop/table*/
+desktop/check-*/
+desktop/sweep-*/
+desktop/havi-series*/
+desktop/test-*/
+desktop/obdp-log.jsonl
+desktop/Why-Weaver-Stopped.txt
+desktop/spectacular-bid.html

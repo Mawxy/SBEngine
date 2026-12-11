@@ -1,0 +1,767 @@
+Equity evaluation network for Flightline N+ (code review issue 4), written and tested 2026-11-10, NOT applied.
+Result: on 68,000 positions from held-out hands the network's error at the search horizon was 22.0 win % points
+against 21.2 for today's conversion, after training on 616,000 positions (24.0 at 150,000, 22.8 at 300,000).
+It does not beat what the engine already does, so the code was taken back out. Details: code-review-2026-11-10.md.
+Adds: eval_eq.bin (models), the hook in Searcher::evaluate, sbsweep --param eqnet, sbtrain equity.
+Apply from the repo root with: patch -p1 --binary < docs/equity-eval-network.patch
+
+diff -u a/src/models.cpp b/src/models.cpp
+--- a/src/models.cpp	2026-11-10 19:41:00.882308232 +0000
++++ b/src/models.cpp	2026-11-10 19:41:00.900308232 +0000
+@@ -27,6 +27,15 @@
+     return n;
+ }
+ 
++int eq_features(const Game& g, int* out) {
++    static_assert(kEqPools == kMetPool, "one input per pool the table covers");
++    int n = nn_features(g, out);
++    const int p = g.to_move();
++    out[n++] = kNNInputs + std::clamp(g.pool(p), 1, kEqPools) - 1;
++    out[n++] = kNNInputs + kEqPools + std::clamp(g.pool(1 - p), 1, kEqPools) - 1;
++    return n;
++}
++
+ Models& models() {
+     static Models m = [] {
+         Models x;
+@@ -45,7 +54,7 @@
+ 
+ std::string load_models_from(const std::string& dir) {
+     static NNWeights eval_w;
+-    static Mlp eval_m, bid_m, info_m;
++    static Mlp eval_m, bid_m, info_m, eq_m;
+     Models& M = models();
+     std::string sum;
+     const std::string sep = dir.empty() || dir.back() == '/' || dir.back() == '\\' ? "" : "/";
+@@ -58,6 +67,10 @@
+     } else {
+         sum += M.eval ? "built-in NNUE" : "classic evaluation";
+     }
++    if (eq_m.load(dir + sep + "eval_eq.bin") && eq_m.in == kEqInputs && eq_m.h1 <= 512 && eq_m.h2 <= 128) {
++        M.eval_eq = &eq_m;
++        sum += ", equity evaluation";
++    }
+     if (bid_m.load(dir + sep + "bid.bin") && bid_m.in == kBidInputs) {
+         M.bid = &bid_m;
+         sum += ", learned bidding";
+diff -u a/src/models.h b/src/models.h
+--- a/src/models.h	2026-11-10 19:41:00.861308233 +0000
++++ b/src/models.h	2026-11-10 19:41:00.879308232 +0000
+@@ -2,6 +2,7 @@
+ // Learned models the engine can use, and the process-wide set in use.
+ //
+ //   eval  NNUE evaluation at the search horizon (nnue.h)
++//   eval_eq  the same for equity search: game edge instead of chips, with the pools as inputs
+ //   bid   bidding model: my 7 tiles -> value of the lead in chips
+ //   info  information-set value network: what one player can see -> chips that player
+ //         nets over the rest of the hand. Blended into each root move's PIMC value,
+@@ -30,8 +31,21 @@
+ constexpr int kInfoH1 = 128, kInfoH2 = 32;
+ int info_features(const View& v, int* out);
+ 
++// Equity evaluation: the NNUE's 165 inputs plus both chip pools, used at the horizon of an
++// equity search instead of turning the NNUE's chips into equity through the table.
++//   165..194  the mover's pool (1..30)   195..224  the opponent's pool (1..30)
++// Output: the mover's game edge where the hand ends, times kEqOutScale (so -5..+5; x 10 = win % points).
++// It is trained on deep equity searches (sbtrain equity), so it knows who runs out first and who
++// is likely to be jockey next, which the average-chips conversion cannot.
++constexpr int kEqPools = 30;
++constexpr int kEqInputs = kNNInputs + 2 * kEqPools;
++constexpr int kEqH1 = 128, kEqH2 = 32;
++constexpr float kEqOutScale = 10.0f;
++int eq_features(const Game& g, int* out);
++
+ struct Models {
+     const NNWeights* eval = nullptr;
++    const Mlp* eval_eq = nullptr;  // equity evaluation (eval_eq.bin), null if none
+     const Mlp* bid = nullptr;
+     const Mlp* info = nullptr;
+     float info_weight = 0;  // blend: (1 - w) * PIMC + w * info network
+@@ -40,7 +54,7 @@
+ 
+ Models& models();
+ 
+-// Loads eval.bin, bid.bin and info.bin from a folder (any that exist and are valid)
++// Loads eval.bin, eval_eq.bin, bid.bin, info.bin and met.txt from a folder (any that exist and are valid)
+ // into models(). Returns a one-line summary.
+ std::string load_models_from(const std::string& dir);
+ 
+diff -u a/src/search.cpp b/src/search.cpp
+--- a/src/search.cpp	2026-11-10 19:41:00.917308231 +0000
++++ b/src/search.cpp	2026-11-10 19:41:00.929308230 +0000
+@@ -84,6 +84,12 @@
+ }  // namespace
+ 
+ int Searcher::evaluate(const Game& g) const {
++    if (p_.equity && p_.eval.nn_eq) {
++        int idx[kNNMaxActive];
++        const int n = eq_features(g, idx);
++        const double edge = p_.eval.nn_eq->eval(idx, n) / kEqOutScale;
++        return eq_units(std::min(0.5, std::max(-0.5, edge)));
++    }
+     int cc;  // centichips, side to move
+     if (p_.eval.nn) {
+         int idx[kNNMaxActive];
+diff -u a/src/search.h b/src/search.h
+--- a/src/search.h	2026-11-10 19:41:00.903308231 +0000
++++ b/src/search.h	2026-11-10 19:41:00.915308231 +0000
+@@ -31,6 +31,10 @@
+     // Static evaluation at the search horizon, centichips, side-to-move view.
+     // With a network (NNUE) it is used; otherwise the classic formula below.
+     const NNWeights* nn = models().eval;
++    // Equity search only: a network that gives the game edge directly (models.h). When it is
++    // null the chips above are turned into equity through the table (pools moved by the average,
++    // nobody jockey).
++    const Mlp* nn_eq = models().eval_eq;
+     int pip_weight = 8;     // classic: per pip of difference (opponent pips - my pips)
+     int tile_weight = 40;   // classic: per tile of difference (opponent tiles - my tiles)
+ };
+diff -u a/src/session.cpp b/src/session.cpp
+--- a/src/session.cpp	2026-11-10 19:41:00.931308230 +0000
++++ b/src/session.cpp	2026-11-10 19:41:00.960308229 +0000
+@@ -623,6 +623,7 @@
+         const std::string name = engine_name(equity_);
+         return "{\"ok\":true,\"name\":" + q(name) + ",\"version\":" + q(kEngineVersion) + ",\"full\":" + q(name + " v" + kEngineVersion) +
+                ",\"nnue\":" + (models().eval ? "true" : "false") + ",\"equity\":" + (equity_ ? "true" : "false") +
++               ",\"equityEval\":" + (models().eval_eq ? "true" : "false") +
+                ",\"models\":" + q(models().description) + "}";
+     }
+     if (cmd == "equity") {
+diff -u a/tools/sbsweep.cpp b/tools/sbsweep.cpp
+--- a/tools/sbsweep.cpp	2026-11-10 19:41:00.988308228 +0000
++++ b/tools/sbsweep.cpp	2026-11-10 19:41:01.009308227 +0000
+@@ -11,7 +11,9 @@
+ //
+ // --param      jockey_value (chips credited for going out), win_value, bid_calibration, or
+ //              equity (1 = play and bid by game equity from the match equity table, 0 = chips;
+-//              e.g. --param equity --values 0,1 --baseline 0 tests equity against chips)
++//              e.g. --param equity --values 0,1 --baseline 0 tests equity against chips),
++//              or eqnet (equity play with the equity evaluation network, 1, against without, 0;
++//              needs eval_eq.bin in --models)
+ // --bidding    calibrated (default): bids come from the search, so jockey_value affects them.
+ //              learned: the trained bidding model, which ignores jockey_value in bidding.
+ // --models     folder with eval.bin / bid.bin / info.bin; omit for the untrained engine
+@@ -211,8 +213,15 @@
+     else if (name == "win_value") p.win_value = x;
+     else if (name == "bid_calibration") p.bid_calibration = x;
+     else if (name == "equity") p.equity = x != 0;
+-    else {
+-        std::fprintf(stderr, "unknown --param %s (use jockey_value, win_value, bid_calibration or equity)\n", name.c_str());
++    else if (name == "eqnet") {  // equity play with (1) or without (0) the equity evaluation network
++        p.equity = true;
++        p.eval.nn_eq = x != 0 ? models().eval_eq : nullptr;
++        if (x != 0 && !models().eval_eq) {
++            std::fprintf(stderr, "--param eqnet needs eval_eq.bin in the --models folder\n");
++            std::exit(1);
++        }
++    } else {
++        std::fprintf(stderr, "unknown --param %s (use jockey_value, win_value, bid_calibration, equity or eqnet)\n", name.c_str());
+         std::exit(1);
+     }
+ }
+diff -u a/tools/sbtrain.cpp b/tools/sbtrain.cpp
+--- a/tools/sbtrain.cpp	2026-11-10 19:41:00.962308229 +0000
++++ b/tools/sbtrain.cpp	2026-11-10 19:41:00.985308228 +0000
+@@ -3,6 +3,8 @@
+ //   sbtrain run    [--hours 48] [--dir training] [--threads N] [--cycle-minutes 80] [--from DIR]
+ //   sbtrain quick  [--dir training-quick] [--threads N]   about 12 minutes, checks everything works
+ //   sbtrain status [--dir training]
++//   sbtrain equity [--hours 6] [--dir training-eq] [--from DIR] [--met FILE] [--threads N] [--cycle-minutes 60]
++//                  trains the equity evaluation network (eval_eq.bin) for Flightline N+; see the end of this note
+ //
+ // --from DIR  starting models for a new training folder (copied into <dir>/promoted if it is empty),
+ //             e.g. --dir training2 --from training\promoted to continue from an earlier run.
+@@ -26,6 +28,26 @@
+ // Promoted models go to <dir>/promoted (eval.bin, bid.bin, info.bin). SpectacularBid.exe
+ // loads them from training\promoted next to it at startup.
+ // Stop any time (close the window or Ctrl+C); run the same command again to resume.
++//
++// sbtrain equity. Equity play scores a line by the chance of winning the game where the hand ends.
++// Where a search stops before the end of the hand it needs that as an estimate, and without this
++// network it gets one by pushing the NNUE's average chips through the match equity table. Each cycle:
++//   1. Data. The current N+ plays hands against itself from scores all over the table. Every
++//      sampled horizon position is labelled at its own score and at two other scores (a third
++//      spread over the table, a third with both pools at 12 or less, a third with both at 18 or
++//      more) by a deeper perfect-information equity search, which ends in the table at the real
++//      end of the hand (who ran out, who is jockey).
++//   2. Train. The newest network keeps learning from the last 6 cycles' labels (they come from
++//      deep searches, not from the network, so it carries on whether or not it was promoted).
++//      One hand in ten is held out whole: the report compares the network with today's
++//      conversion on those hands, by score. That table is the first thing to read: the network
++//      is only worth having where it has the lower error.
++//   3. Gate. Candidate against the network in use, in full games scored by WINS, same deals
++//      with seats swapped, half from 30-30 and half from scores spread over the table. Promoted
++//      when ahead with one-sided 95% confidence.
++// --from gives the other models (eval.bin, bid.bin, info.bin). --met is the match equity table to
++// learn against (default: the one built into this program). <dir>/promoted ends up a complete
++// models folder: the networks, eval_eq.bin and met.txt. A new table means training again.
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -48,6 +70,7 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "../src/met.h"
+ #include "../src/search.h"
+ 
+ #ifdef _WIN32
+@@ -69,6 +92,10 @@
+     int threads = 1;
+     bool quick = false;
+     std::string from;
++    // sbtrain equity
++    std::string met;       // match equity table file ("" = built in, or the one already in <dir>/promoted)
++    bool no_gate = false;  // data and training only (for checking the error table quickly)
++    int steps = 20000;     // optimizer steps per cycle, at least (capped at 30 passes over the data)
+ };
+ 
+ constexpr int kRandomPct = 25;        // self-play exploration: chance of a random move...
+@@ -164,20 +191,22 @@
+ // ------------------------------------------------------------------ models
+ 
+ struct ModelSet {
+-    bool has_eval = false, has_bid = false, has_info = false;
+-    Mlp eval, bid, info;
++    bool has_eval = false, has_bid = false, has_info = false, has_eq = false;
++    Mlp eval, bid, info, eq;
+     NNWeights eval_w{};
+ 
+     void load(const std::string& dir) {
+         has_eval = eval.load(dir + "/eval.bin") && mlp_to_nnue(eval, eval_w);
+         has_bid = bid.load(dir + "/bid.bin") && bid.in == kBidInputs;
+         has_info = info.load(dir + "/info.bin") && info.in == kInfoInputs;
++        has_eq = eq.load(dir + "/eval_eq.bin") && eq.in == kEqInputs && eq.h1 <= 512 && eq.h2 <= 128;
+     }
+     void apply(SearchParams& p) const {
+         p.eval.nn = has_eval ? &eval_w : nullptr;
+         p.bid_model = has_bid ? &bid : nullptr;
+         p.info_model = has_info ? &info : nullptr;
+         p.info_weight = has_info ? info.meta : 0.0f;
++        p.eval.nn_eq = has_eq ? &eq : nullptr;
+     }
+     std::string describe() const {
+         std::string s = has_eval ? "NNUE" : "classic eval";
+@@ -187,6 +216,7 @@
+             std::snprintf(b, sizeof b, ", info network %d-%d (weight %.2f)", info.h1, info.h2, info.meta);
+             s += b;
+         }
++        if (has_eq) s += ", equity evaluation";
+         return s;
+     }
+ };
+@@ -213,15 +243,17 @@
+ // action. Returns the final pools.
+ template <class OnPos>
+ std::array<int, 2> play_hand(const std::array<int8_t, kNumTiles>& order, int leader, const SearchParams* players,
+-                             std::mt19937_64& rng, int random_pct, int explore_plies, OnPos&& on_pos) {
++                             std::mt19937_64& rng, int random_pct, int explore_plies, OnPos&& on_pos,
++                             std::array<int, 2> pools = {30, 30}) {
+     Game g;
+-    g.set_pools(30, 30);
++    g.set_pools(pools[0], pools[1]);
+     if (leader >= 0) g.set_jockey(leader);
+     g.deal(order);
+     View v[2] = {View(0), View(1)};
+     for (int q = 0; q < 2; ++q) {
+         v[q].new_game();
+         if (leader >= 0) v[q].set_jockey(leader);
++        v[q].set_pools(pools[0], pools[1]);
+         v[q].start_hand(g.hand(q), g.to_move());
+     }
+     if (leader >= 0) {
+@@ -753,6 +785,456 @@
+     return 0;
+ }
+ 
++// ------------------------------------------------------------------ equity evaluation (sbtrain equity)
++
++constexpr int kEqScoresPerLeaf = 3;  // each horizon position is labelled at its own score and at two others
++constexpr int kEqWindow = 6;         // generations of labels kept (labelling is quick: millions per hour)
++constexpr int kEqMaxPasses = 30;     // more passes over a small set only memorizes it
++constexpr size_t kEqCap = 6'000'000;
++constexpr double kShareEqData = 0.25, kShareEqGate = 0.65;  // games are the scarce part, not labels
++
++// A score to learn or test at: a third spread over the whole table, a third late in the game
++// (both pools 12 or less), a third early (both 18 or more, where every game starts).
++std::array<int, 2> random_score(std::mt19937_64& rng) {
++    const int kind = static_cast<int>(rng() % 3);
++    const int lo = kind == 2 ? 18 : 1, hi = kind == 1 ? 12 : 30;
++    return {lo + static_cast<int>(rng() % (hi - lo + 1)), lo + static_cast<int>(rng() % (hi - lo + 1))};
++}
++
++// What an equity search uses at its horizon without the network: the evaluation's chips pushed
++// through the table. In the network's units (edge x kEqOutScale), for the side to move.
++float conversion_value(const ModelSet& m, const Game& g) {
++    const int p = g.to_move(), o = 1 - p;
++    double chips;
++    if (m.has_eval) {
++        int idx[kNNMaxActive];
++        const int n = nn_features(g, idx);
++        chips = nn_eval(m.eval_w, idx, n);
++    } else {
++        const EvalParams e;
++        chips = (e.pip_weight * (pip_total(g.hand(o)) - pip_total(g.hand(p))) + e.tile_weight * (tile_count(g.hand(o)) - tile_count(g.hand(p)))) / 100.0;
++    }
++    return static_cast<float>(edge_from_chips(g.pool(p), g.pool(o), chips) * kEqOutScale);
++}
++
++// Data file for the equity network: per position n, n input indices, the label, then the
++// conversion's value for the same position (kept for the error table, not for training).
++void append_eq(const std::string& path, const std::vector<MlpSample>& s, const std::vector<float>& base, std::mutex& mu) {
++    std::vector<uint8_t> buf;
++    buf.reserve(s.size() * 56);
++    for (size_t i = 0; i < s.size(); ++i) {
++        buf.push_back(s[i].n);
++        buf.insert(buf.end(), s[i].idx, s[i].idx + s[i].n);
++        const auto* t = reinterpret_cast<const uint8_t*>(&s[i].target);
++        buf.insert(buf.end(), t, t + 4);
++        const auto* b = reinterpret_cast<const uint8_t*>(&base[i]);
++        buf.insert(buf.end(), b, b + 4);
++    }
++    std::lock_guard<std::mutex> lock(mu);
++    if (FILE* f = std::fopen(path.c_str(), "ab")) {
++        std::fwrite(buf.data(), 1, buf.size(), f);
++        std::fclose(f);
++    }
++}
++
++void read_eq(const std::string& path, std::vector<MlpSample>& out, std::vector<float>& base) {
++    FILE* f = std::fopen(path.c_str(), "rb");
++    if (!f) return;
++    for (;;) {
++        MlpSample s;
++        float b = 0;
++        if (std::fread(&s.n, 1, 1, f) != 1) break;
++        if (s.n > sizeof s.idx || std::fread(s.idx, 1, s.n, f) != s.n || std::fread(&s.target, 4, 1, f) != 1 || std::fread(&b, 4, 1, f) != 1) break;
++        out.push_back(s);
++        base.push_back(b);
++    }
++    std::fclose(f);
++}
++
++// 1. Horizon positions from N+ self-play at scores all over the table, labelled by a deeper equity search.
++void phase_eq_data(const Config& c, const ModelSet& best, int gen, Clock::time_point deadline) {
++    std::mutex mu;
++    std::atomic<long long> hands{0}, total{0};
++    SearchParams player = c.quick ? player_params(best, 8, 1500) : player_params(best, 12, 4000);
++    player.equity = true;
++    player.leaf_hook = leaf_hook;
++    SearchParams label = player_params(best, 1, c.quick ? 6000 : 30000);
++    label.equity = true;
++    // One hand in ten is kept out of training, whole: a position's other scores and the rest of
++    // its hand are too close to it to count as unseen.
++    const std::string path = data_path(c, "eq", gen), test_path = data_path(c, "eqtest", gen);
++    const auto t0 = Clock::now();
++    // Seeded by the clock as well: a cycle that is paused and resumed must not deal the same hands again.
++    run_until(c, deadline, 9000 + gen + static_cast<uint64_t>(std::time(nullptr)) * 131, [&](int, std::mt19937_64& rng) {
++        thread_local std::unique_ptr<Searcher> labeler;
++        if (!labeler) labeler = std::make_unique<Searcher>(label, 19);
++        t_leaf_rng.seed(rng());
++        std::vector<MlpSample> out;
++        std::vector<float> base;
++        std::vector<int> vals;
++        auto flush_leaves = [&] {
++            for (const Game& lg : t_leaves) {
++                if (lg.phase() != Phase::Play) continue;
++                const std::vector<Action> acts = lg.legal_actions();
++                if (acts.empty()) continue;
++                const int p = lg.to_move();
++                for (int k = 0; k < kEqScoresPerLeaf; ++k) {
++                    Game x = lg;
++                    if (k > 0) {
++                        const auto sc = random_score(rng);
++                        if (p == 0) x.set_pools(sc[0], sc[1]);
++                        else x.set_pools(sc[1], sc[0]);
++                    }
++                    labeler->root_values(x, acts, vals);
++                    // Root values are 10000 per unit of edge, for the side to move.
++                    const float target = static_cast<float>(*std::max_element(vals.begin(), vals.end()) / 10000.0 * kEqOutScale);
++                    int idx[kInfoInputs];
++                    MlpSample e;
++                    fill_sample(e, idx, eq_features(x, idx), target);
++                    out.push_back(e);
++                    base.push_back(conversion_value(best, x));
++                }
++            }
++            t_leaves.clear();
++            t_leaf_seen = 0;
++        };
++        t_leaves.clear();
++        t_leaf_seen = 0;
++        const SearchParams players[2] = {player, player};
++        const int leader = rng() % 2 ? static_cast<int>(rng() % 2) : -1;
++        play_hand(random_deal(rng), leader, players, rng, kRandomPct, kExplorePlies, [&](const Game&, View*) { flush_leaves(); }, random_score(rng));
++        flush_leaves();
++        append_eq(rng() % 10 == 0 ? test_path : path, out, base, mu);
++        total += static_cast<long long>(out.size());
++        ++hands;
++    });
++    logf("  data: %lld hands, %lld labelled horizon positions (%s)", hands.load(), total.load(),
++         fmt_dur(std::chrono::duration<double>(Clock::now() - t0).count()).c_str());
++}
++
++// A game from a given score and jockey (seat, -1 nobody) to the end. Returns the winner's seat, -1 if unfinished.
++int play_game_from(uint64_t deal_seed, int pool0, int pool1, int jockey, const SearchParams* players, std::mt19937_64& rng) {
++    std::mt19937_64 deal_rng(deal_seed);
++    Game g;
++    g.set_pools(pool0, pool1);
++    g.set_jockey(jockey);
++    g.deal(random_deal(deal_rng));
++    View v[2] = {View(0), View(1)};
++    auto start_views = [&] {
++        for (int q = 0; q < 2; ++q) {
++            v[q].set_jockey(g.jockey());
++            v[q].set_pools(g.pool(0), g.pool(1));
++            v[q].start_hand(g.hand(q), g.to_move());
++        }
++    };
++    for (auto& x : v) x.new_game();
++    start_views();
++    int guard = 0;
++    while (g.phase() != Phase::GameOver && ++guard < 5000) {
++        if (g.phase() == Phase::HandOver) {
++            g.next_hand(deal_rng);
++            start_views();
++            continue;
++        }
++        const int w = g.to_move();
++        SearchParams q = players[w];
++        q.seed = rng();
++        const Action a = choose_action(v[w], q);
++        g.apply(a);
++        for (int k = 0; k < 2; ++k) v[k].observe(w, a, (k == w && a.kind == Action::Draw) ? g.last_drawn() : -1);
++        if (g.phase() == Phase::HandOver || g.phase() == Phase::GameOver)
++            for (int k = 0; k < 2; ++k) {
++                if (v[k].phase() == Phase::Play || v[k].phase() == Phase::Bidding) v[k].end_hand(g.last_hand_end(), g.jockey());
++                v[k].set_jockey(g.jockey());
++                v[k].set_pools(g.pool(0), g.pool(1));
++            }
++    }
++    return g.phase() == Phase::GameOver ? g.winner() : -1;
++}
++
++// Full games scored by wins: the same start and deals twice with seats swapped. Half start at
++// 30-30, half at a score spread over the table with a random jockey. Score: the candidate's share
++// of each pair's two games, above one half.
++GateResult gate_wins(const Config& c, const SearchParams& cand, const SearchParams& base, Clock::time_point deadline, uint64_t seed) {
++    std::mutex mu;
++    double sum = 0, sumsq = 0;
++    long long n = 0;
++    run_until(c, deadline, seed, [&](int, std::mt19937_64& rng) {
++        const uint64_t deal_seed = rng();
++        std::array<int, 2> sc = {30, 30};
++        int jockey = -1;
++        if (rng() % 2) {
++            sc = random_score(rng);
++            jockey = static_cast<int>(rng() % 3) - 1;
++        }
++        const SearchParams p1[2] = {cand, base}, p2[2] = {base, cand};
++        const int w1 = play_game_from(deal_seed, sc[0], sc[1], jockey, p1, rng);
++        const int w2 = play_game_from(deal_seed, sc[0], sc[1], jockey, p2, rng);
++        if (w1 < 0 || w2 < 0) return;
++        const double x = ((w1 == 0) + (w2 == 1)) / 2.0 - 0.5;
++        std::lock_guard<std::mutex> lock(mu);
++        sum += x;
++        sumsq += x * x;
++        ++n;
++    });
++    GateResult r = finish_gate(sum, sumsq, n, c.quick ? 4 : 200);
++    return r;
++}
++
++// Error by score on labels kept out of training: today's conversion against a network.
++struct EqBand {
++    const char* name;
++    int lo, hi;  // smaller pool
++};
++const EqBand kEqBands[] = {{"1-3", 1, 3}, {"4-6", 4, 6}, {"7-12", 7, 12}, {"13-20", 13, 20}, {"21-30", 21, 30}};
++constexpr int kEqNBands = sizeof kEqBands / sizeof kEqBands[0];
++
++int eq_band(const MlpSample& s) {
++    int a = 30, b = 30;
++    for (int i = 0; i < s.n; ++i) {
++        if (s.idx[i] >= kNNInputs && s.idx[i] < kNNInputs + kEqPools) a = s.idx[i] - kNNInputs + 1;
++        else if (s.idx[i] >= kNNInputs + kEqPools) b = s.idx[i] - kNNInputs - kEqPools + 1;
++    }
++    const int m = std::min(a, b);
++    for (int k = 0; k < kEqNBands; ++k)
++        if (m >= kEqBands[k].lo && m <= kEqBands[k].hi) return k;
++    return kEqNBands - 1;
++}
++
++struct EqErrors {
++    long long n[kEqNBands + 1] = {};
++    double conv[kEqNBands + 1] = {}, net[kEqNBands + 1] = {}, spread[kEqNBands + 1] = {}, mean[kEqNBands + 1] = {};
++};
++
++// In win % points (network units x 100 / kEqOutScale). Index kEqNBands is every score together.
++EqErrors eq_errors(const Mlp& net, const std::vector<MlpSample>& test, const std::vector<float>& base) {
++    EqErrors e;
++    const double pts = 100.0 / kEqOutScale;
++    for (size_t i = 0; i < test.size(); ++i) {
++        const double y = test[i].target * pts, c = base[i] * pts, m = net.eval(test[i].idx, test[i].n) * pts;
++        for (int k : {eq_band(test[i]), kEqNBands}) {
++            ++e.n[k];
++            e.conv[k] += (c - y) * (c - y);
++            e.net[k] += (m - y) * (m - y);
++            e.spread[k] += y * y;
++            e.mean[k] += y;
++        }
++    }
++    for (int k = 0; k <= kEqNBands; ++k)
++        if (e.n[k]) {
++            e.mean[k] /= e.n[k];
++            e.spread[k] = std::sqrt(std::max(0.0, e.spread[k] / e.n[k] - e.mean[k] * e.mean[k]));
++            e.conv[k] = std::sqrt(e.conv[k] / e.n[k]);
++            e.net[k] = std::sqrt(e.net[k] / e.n[k]);
++        }
++    return e;
++}
++
++std::string eq_error_table(const EqErrors& e) {
++    std::ostringstream o;
++    o << "| smaller pool | held-out positions | spread of true values | today's conversion | network |\n|---|---|---|---|---|\n";
++    char b[200];
++    for (int k = 0; k <= kEqNBands; ++k) {
++        if (!e.n[k]) continue;
++        std::snprintf(b, sizeof b, "| %s | %lld | %.1f | %.1f | %.1f |\n", k < kEqNBands ? kEqBands[k].name : "all", e.n[k], e.spread[k], e.conv[k], e.net[k]);
++        o << b;
++    }
++    return o.str();
++}
++
++void write_eq_report(const Config& c, const State& st, const ModelSet& best, const std::string& table) {
++    std::ofstream out(c.dir + "/REPORT.md");
++    out << "# Equity evaluation training (Flightline N+)\n\n";
++    out << "Updated " << stamp() << ". Time used " << fmt_dur(st.num("elapsed")) << " of " << fmt_dur(st.num("budget")) << ", "
++        << static_cast<int>(st.num("cycle")) << " cycles, " << static_cast<long long>(st.num("eq_window")) << " labelled positions in use (the last "
++        << kEqWindow << " cycles).\n\n";
++    out << "**In use now (" << c.dir << "\\promoted):** " << best.describe() << "\n\n";
++    out << "Generations trained: " << static_cast<int>(st.num("eq_gen")) << ", promoted: " << static_cast<int>(st.num("eq_promoted"))
++        << ". Last gate: " << st.str("eq_last", "none yet") << "\n\n";
++    out << "The gate plays the newest network against the one in use (or against no network) in full games, "
++           "same deals with seats swapped, and counts wins. Promoted when ahead with one-sided 95% confidence.\n\n";
++    if (!table.empty()) {
++        out << "## Error at the search horizon, newest network\n\n";
++        out << "On hands kept out of training (one in ten, whole), in win % points (RMS). True value: a deep equity search from the position. "
++               "Today's conversion: the evaluation's average chips through the table, which is what equity play uses without this network. "
++               "The network is only worth having where its column is the lower one.\n\n"
++            << table << "\n";
++    }
++    out << "Full history: `results.csv`. Running log: `log.txt`.\n";
++}
++
++int run_equity(Config c) {
++    fs::create_directories(c.dir + "/data");
++    fs::create_directories(c.dir + "/promoted");
++    fs::create_directories(c.dir + "/candidates");
++    g_dir = c.dir;
++    State st;
++    st.load(c.dir + "/state.txt");
++    const double budget = c.hours * 3600;
++    st.set("budget", budget);
++    if (st.num("elapsed") >= budget) {
++        logf("This run has already used its %s. Use --hours to extend it (for example --hours %.0f).", fmt_dur(budget).c_str(), c.hours + 24);
++        return 0;
++    }
++    if (!c.from.empty()) {
++        bool empty = true;
++        for (const char* f : {"eval.bin", "info.bin", "bid.bin", "eval_eq.bin"})
++            if (fs::exists(c.dir + "/promoted/" + f)) empty = false;
++        if (empty) {
++            for (const char* f : {"eval.bin", "info.bin", "bid.bin", "eval_eq.bin"}) {
++                std::error_code ec;
++                if (fs::exists(c.from + "/" + f)) fs::copy_file(c.from + "/" + f, c.dir + "/promoted/" + f, ec);
++            }
++            logf("Starting from the models in %s", fs::absolute(c.from).string().c_str());
++        }
++    }
++    // The table the labels are in: --met, else the one already in promoted (a resumed run), else the built-in one.
++    static MetTable met;
++    const std::string met_here = c.dir + "/promoted/met.txt";
++    if (!c.met.empty()) {
++        if (!met_load(met, c.met)) {
++            logf("Could not read the match equity table %s", c.met.c_str());
++            return 1;
++        }
++        met_active() = &met;
++        met_save(met, met_here, "copied from " + c.met + " by sbtrain equity");
++        logf("Match equity table: %s", c.met.c_str());
++    } else if (met_load(met, met_here)) {
++        met_active() = &met;
++        logf("Match equity table: %s", met_here.c_str());
++    } else if (met_active()) {
++        met_save(*met_active(), met_here, "the table built into sbtrain");
++        logf("Match equity table: the one built into this program");
++    } else {
++        logf("No match equity table: give one with --met");
++        return 1;
++    }
++    prevent_sleep(true);
++#ifdef _WIN32
++    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
++#endif
++    const auto session_start = Clock::now();
++    const double elapsed0 = st.num("elapsed");
++    auto elapsed = [&] { return elapsed0 + std::chrono::duration<double>(Clock::now() - session_start).count(); };
++    auto remaining = [&] { return budget - elapsed(); };
++    auto save = [&] {
++        st.set("elapsed", elapsed());
++        st.save(c.dir + "/state.txt");
++    };
++    ModelSet best;
++    best.load(c.dir + "/promoted");
++    logf("Equity evaluation training: %d threads, %s budget, %s left. Folder: %s", c.threads, fmt_dur(budget).c_str(),
++         fmt_dur(remaining()).c_str(), fs::absolute(c.dir).string().c_str());
++    logf("Starting models: %s", best.describe().c_str());
++    std::string table = st.str("eq_table");
++    for (size_t i = 0; (i = table.find("\\n", i)) != std::string::npos;) table.replace(i, 2, "\n");
++    write_eq_report(c, st, best, table);
++
++    const double cycle = c.cycle_minutes * 60;
++    auto until = [&](double share) {
++        const double secs = std::max(5.0, std::min(cycle * share, remaining()));
++        return Clock::now() + std::chrono::milliseconds(static_cast<long long>(secs * 1000));
++    };
++    const std::string latest = c.dir + "/candidates/eq_latest.bin";
++
++    while (remaining() > 30) {
++        const int cyc = static_cast<int>(st.num("cycle")) + 1;
++        const int gen = static_cast<int>(st.num("eq_gen")) + 1;
++        logf("Cycle %d (%s left)", cyc, fmt_dur(remaining()).c_str());
++        std::mt19937_64 rng(cyc * 31337ULL + 7);
++
++        phase_eq_data(c, best, gen, until(c.no_gate ? 0.92 : kShareEqData));
++        save();
++
++        // The last few generations' labels; the held-out hands are only for the error table.
++        std::vector<MlpSample> train, test;
++        std::vector<float> train_base, test_base;
++        for (int g = std::max(1, gen - kEqWindow + 1); g <= gen; ++g) {
++            read_eq(data_path(c, "eq", g), train, train_base);
++            read_eq(data_path(c, "eqtest", g), test, test_base);
++        }
++        train_base.clear();
++        train_base.shrink_to_fit();
++        st.set("eq_window", static_cast<double>(train.size() + test.size()));
++        if (train.size() > kEqCap) {
++            std::shuffle(train.begin(), train.end(), rng);
++            train.resize(kEqCap);
++        }
++        if (train.size() < 2000) {
++            logf("  only %zu labelled positions so far: more data before training", train.size());
++            st.set("eq_gen", gen);
++            st.set("cycle", cyc);
++            save();
++            continue;
++        }
++        // Keep learning from the newest network, promoted or not: its labels don't depend on it.
++        Mlp cand(kEqInputs, kEqH1, kEqH2);
++        const bool cont = cand.load(latest) && cand.in == kEqInputs && cand.h1 == kEqH1 && cand.h2 == kEqH2;
++        if (!cont) {
++            if (best.has_eq && best.eq.h1 == kEqH1 && best.eq.h2 == kEqH2) cand = best.eq;
++            else {
++                cand = Mlp(kEqInputs, kEqH1, kEqH2);
++                cand.init_random(rng, 0.0f);
++            }
++        }
++        TrainOptions opt = train_opts(c, 4, rng());
++        opt.epochs = static_cast<int>(std::min<double>(kEqMaxPasses, std::max(c.quick ? 2.0 : 3.0, std::ceil(static_cast<double>(c.steps) * opt.batch / train.size()))));
++        opt.verbose = false;
++        logf("  generation %d: training on %zu positions, %d passes (%zu more from held-out hands)", gen, train.size(), opt.epochs, test.size());
++        const TrainResult tr = train_mlp(cand, train, opt);
++        train.clear();
++        train.shrink_to_fit();
++        cand.save(latest);
++        cand.save(c.dir + "/candidates/eq_" + std::to_string(gen) + ".bin");
++        const EqErrors err = eq_errors(cand, test, test_base);
++        table = eq_error_table(err);
++        logf("  error on %lld held-out positions, win %% points: today's conversion %.1f, network %.1f (spread of true values %.1f)",
++             err.n[kEqNBands], err.conv[kEqNBands], err.net[kEqNBands], err.spread[kEqNBands]);
++        {
++            std::string flat = table;
++            for (size_t i = 0; (i = flat.find('\n', i)) != std::string::npos;) flat.replace(i, 1, "\\n");
++            st.set_str("eq_table", flat);
++        }
++        st.set("eq_gen", gen);
++        prune_data(c, "eq", gen, kEqWindow);
++        prune_data(c, "eqtest", gen, kEqWindow);
++        save();
++        write_eq_report(c, st, best, table);
++
++        if (!c.no_gate && remaining() > 30) {
++            ModelSet cm = best;
++            cm.eq = cand;
++            cm.has_eq = true;
++            SearchParams pc = c.quick ? player_params(cm, 8, 1500) : player_params(cm, 12, 4000);
++            SearchParams pb = c.quick ? player_params(best, 8, 1500) : player_params(best, 12, 4000);
++            pc.equity = pb.equity = true;
++            const GateResult g = gate_wins(c, pc, pb, until(kShareEqGate), rng());
++            logf("  generation %d vs in use: %+.1f win %% points (se %.1f, %lld game pairs) -> %s", gen, 100 * g.mean, 100 * g.se, g.n,
++                 g.promote ? "PROMOTED" : "kept current");
++            if (g.promote) {
++                cand.save(c.dir + "/promoted/eval_eq.bin");
++                best.eq = cand;
++                best.has_eq = true;
++                st.set("eq_promoted", st.num("eq_promoted") + 1);
++            }
++            record_gate(c, "eq", gen, g, tr.holdout_mse, tr.holdout_var);
++            char b[160];
++            std::snprintf(b, sizeof b, "gen %d: %+.1f win %% points (se %.1f, %lld pairs) %s", gen, 100 * g.mean, 100 * g.se, g.n,
++                          g.promote ? "promoted" : "not promoted");
++            st.set_str("eq_last", b);
++        }
++        st.set("cycle", cyc);
++        save();
++        write_eq_report(c, st, best, table);
++        logf("Cycle %d done. In use: %s", cyc, best.describe().c_str());
++    }
++    save();
++    write_eq_report(c, st, best, table);
++    prevent_sleep(false);
++    logf("Finished. %s\\promoted is a complete models folder (networks, eval_eq.bin if promoted, met.txt).", c.dir.c_str());
++    return 0;
++}
++
+ int status(const Config& c) {
+     std::ifstream in(c.dir + "/REPORT.md");
+     if (!in) {
+@@ -769,6 +1251,11 @@
+     const std::string mode = argc > 1 ? argv[1] : "";
+     Config c;
+     c.threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1);
++    if (mode == "equity") {
++        c.dir = "training-eq";
++        c.hours = 6;
++        c.cycle_minutes = 60;
++    }
+     if (mode == "quick") {
+         c.dir = "training-quick";
+         c.hours = 0.2;
+@@ -783,17 +1270,24 @@
+         else if (a == "--threads" && has) c.threads = std::max(1, std::atoi(argv[++i]));
+         else if (a == "--cycle-minutes" && has) c.cycle_minutes = std::max(1.0, std::atof(argv[++i]));
+         else if (a == "--from" && has) c.from = argv[++i];
++        else if (a == "--met" && has) c.met = argv[++i];
++        else if (a == "--steps" && has) c.steps = std::max(50, std::atoi(argv[++i]));
++        else if (a == "--no-gate") c.no_gate = true;
++        else if (a == "--quick") c.quick = true;
+         else {
+             std::printf("unknown option %s\n", a.c_str());
+             return 1;
+         }
+     }
+     if (mode == "run" || mode == "quick") return run(c);
++    if (mode == "equity") return run_equity(c);
+     if (mode == "status") return status(c);
+     std::printf(
+         "Spectacular Bid training\n\n"
+         "  sbtrain run    [--hours 48] [--dir training] [--threads N] [--cycle-minutes 80] [--from DIR]\n"
+         "  sbtrain quick  [--threads N]        about 12 minutes; checks everything works\n"
+-        "  sbtrain status [--dir training]\n");
++        "  sbtrain status [--dir training]\n"
++        "  sbtrain equity [--hours 6] [--dir training-eq] [--from DIR] [--met FILE] [--threads N] [--cycle-minutes 60]\n"
++        "                 trains the equity evaluation network for Flightline N+\n");
+     return 1;
+ }

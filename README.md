@@ -62,7 +62,8 @@ The search takes after Stockfish, adapted for hidden tiles. Stockfish searches o
   Options: `--havi 5d092f9` (current HaviEngine, the default), `shipped` or `fixed` (old version); `--dets`, `--nodes`, `--havi-ms`, `--seed`; `--ours random` replaces our engine with a random mover as a harness check. Leave out `--models` for the untrained engine.
 - **Batch bot vs bot, WebAssembly engine:** `node arena/run_arena.mjs 20 32 20000 1000 1 shipped` (games, our samples, our nodes, HaviEngine ms per move, seed, HaviEngine version).
 - **Match equity table:** `sbequity --hands 30000 --threads 15 --dets 32 --nodes 20000 --dir equity` (resumable; `--build-only` rebuilds from `equity/hands.csv`). Writes `met.txt`, `met_table.cpp` and `REPORT.md`.
-- **Command line:** `sbcli [models_folder]` reads one command per line and answers in JSON, like UCI for chess. Main commands: `new <seat>` (analyze from your seat), `match <seat> [seed]` (play the engine), `arena [seed]` (bot vs bot), `move <move>`, `analyze [samples] [nodes]`, `review [samples] [nodes]` (grade the decision at this point, mover's view and full view), `peek` (both hands, app-dealt games), `botchoice`, `next`, `undo`, `state`, `record`. See `src/session.h`.
+- **Command line:** `sbcli [models_folder] [--bot N-|N|N+] [--equity]` reads one command per line and answers in JSON, like UCI for chess. Main commands: `new <seat>` (analyze from your seat), `match <seat> [seed]` (play the engine), `arena [seed]` (bot vs bot), `move <move>`, `analyze [samples] [nodes]`, `review [samples] [nodes]` (grade the decision at this point, mover's view and full view), `peek` (both hands, app-dealt games), `botchoice`, `next`, `undo`, `state`, `record`, `equity on|off` (play and analyze by the chance of winning the game instead of chips; off by default, `--equity` turns it on at start). `id` names the bot. See `src/session.h`.
+- **Three bots, one code base (v1.0):** **Flightline N-** has no trained networks, **Flightline N** uses the trained networks and plays by chips, **Flightline N+** uses them and plays by game equity. Pick one with `--bot` (`sbcli`, `arena/obdp_server.mjs`, `arena/havi_series.mjs`) or `set BOT=` in `Run-OBDP-Server.bat` and `Run-Havi-Series.bat`.
 
 ## Build
 **Native** (CMake: Visual Studio, MinGW, Linux). Builds the library, tests and command-line tools:
@@ -96,6 +97,7 @@ npx esbuild entry.js --bundle --format=iife --global-name=HaviEngine --alias:@=<
 | `src/view.*` | One player's view, inference, sampling hidden tiles |
 | `src/search.*` | Alpha-beta search, PIMC move analysis, bid analysis |
 | `src/session.*` | Text command interface and notation parsing; every front end talks to the engine through it |
+| `src/sbg.*` | `.sbg` game records: reader and line helpers (the writer is in `session.cpp`) |
 | `src/nnue.*`, `src/nnue_weights.cpp` | NNUE network; no weights are compiled in, trained ones load from files |
 | `src/mlp.*`, `src/models.*` | Small sparse network and trainer; bidding and info-set features; model loading |
 | `tests/test_rules.cpp` | Rule scenarios, inference checks, search vs brute-force minimax, random self-play invariants |
@@ -110,7 +112,7 @@ npx esbuild entry.js --bundle --format=iife --global-name=HaviEngine --alias:@=<
 | `gui/` | Browser GUI template; `build.py` embeds the engine and HaviEngine into one page |
 | `arena/` | HaviEngine bundles and adapters, batch runners |
 | `desktop/` | Windows build script, training launchers, `TRAINING.md` |
-| `docs/` | Notation guide |
+| `docs/` | Notation guide, `.sbg` record format (`SBG_FORMAT.md`) |
 
 ## Training
 `sbtrain` trains three models by self-play and keeps a new generation only if it beats the current best head to head:
@@ -151,4 +153,5 @@ The `arena/havi-bundle*.js` files are the Havilands' code. Keep this repo privat
 - [x] Match equity table and game win probability on every move and position
 - [ ] Play and bid to maximize game win probability (then test in full games scored by wins)
 - [ ] Trained models in the browser version
-- [ ] Engine reads position strings and `.sbg` records
+- [x] Engine reads and writes `.sbg` records (docs/SBG_FORMAT.md)
+- [ ] Engine reads position strings

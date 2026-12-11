@@ -4,7 +4,7 @@ A short way to write down Spectacular Bid moves and games, modeled on chess nota
 
 There are three parts:
 - **Moves**: how to write one action, like `64` or `41@R`.
-- **Game records** (`.sbg` files): a whole game, hand by hand.
+- **Game records** (`.sbg` files): a whole game, hand by hand ([SBG_FORMAT.md](SBG_FORMAT.md)).
 - **Position strings**: one line that describes a single position.
 
 ## Seats
@@ -53,7 +53,8 @@ Every arm of the layout is named by the way it points **from the recording playe
 | Draw a tile you can't see (opponent's draw) | `d` | `d` |
 | Draw a tile you can see (your own draw) | `d<tile>` | `d32` |
 | Pass (can't play, boneyard empty) | `p` | `p` |
-| Bid n chips | `b<n>` | `b3` |
+| Bid n points (a multiple of 5) | `b<n>` | `b15` (3 chips) |
+| Bid n chips | `b<n>c` | `b3c` (same as `b15`) |
 | Opening bid of 0 (pass the auction) | `b0` | `b0` |
 | Accept the current bid | `a` | `a` |
 
@@ -67,73 +68,31 @@ Every arm of the layout is named by the way it points **from the recording playe
 After a move you can add the points it scored, such as `64 +10` or `53@U +15`. Points are the board count, and every 5 points is 1 chip. The engine ignores the annotation when it reads a move, and it adds annotations when it writes a record.
 
 ## Bidding
-After a hand ends in a domino, the player who went out becomes the **jockey**. Players bid chips for the right to lead the next hand.
+After a hand ends in a domino, the player who went out becomes the **jockey**. Players bid for the right to lead the next hand. Bids are typed in points, 5 per chip, as in `.sbg` records (`b15` = 3 chips); add `c` to type chips instead (`b3c`).
 
 - The other player (who lost the hand) **opens**. They can bid any amount they can afford, including `b0`.
 - `b0` passes the auction: the jockey leads for free and play begins.
-- After any other opening bid, each player either **raises** (`b<n>`, at least 1 higher) or **accepts** (`a`).
+- After any other opening bid, each player either **raises** (`b<n>`, at least 5 points higher) or **accepts** (`a`).
 - Accepting ends the auction. The high bidder pays the bid to the opponent and leads any tile.
-- The jockey gets a 3-chip credit and pays only the amount above 3. For example, a jockey who wins at `b5` pays 2 chips.
+- The jockey gets a 3-chip (15-point) credit and pays only the amount above it. For example, a jockey who wins at `b25` pays 2 chips.
 
 Examples, with Seat 1 as jockey and Seat 2 opening:
 
 | Auction | Meaning |
 |---|---|
 | `b0` | Seat 2 passes. Seat 1 leads free. |
-| `b2 a` | Seat 2 bids 2 and Seat 1 accepts. Seat 2 pays 2 chips and leads. |
-| `b2 b3 a` | Seat 1 raises to 3 and Seat 2 accepts. Seat 1 leads and pays nothing (3 minus the credit). |
-| `b2 b4 b5 a` | Seat 2 wins at 5, pays 5 chips and leads. |
+| `b10 a` | Seat 2 bids 10 and Seat 1 accepts. Seat 2 pays 2 chips and leads. |
+| `b10 b15 a` | Seat 1 raises to 15 and Seat 2 accepts. Seat 1 leads and pays nothing (15 minus the credit). |
+| `b10 b20 b25 a` | Seat 2 wins at 25, pays 5 chips and leads. |
 
 The first hand, and any hand after a blocked hand, has no auction. The player with the highest double must lead it.
 
 ## Game records (.sbg)
-A record has a few header lines, then one block per hand.
+Game records use the `.sbg` format in [SBG_FORMAT.md](SBG_FORMAT.md): fixed-width text with one line per action, tiles as `[a-b]` and arms as arrows. Moves typed into the engine still use the notation above.
 
-```
-[Event "Friday night"]
-[Date "2026.10.09"]
-[Seat1 "Max"]
-[Seat2 "Chris"]
-[View "1"]
-[Result "1-0"]
+To get a record of a game played in the app, open the game log, press **Record**, then **Copy record** or **Download .sbg**. To replay one, paste it (or open the file) under **Replay a saved game** on the New game screen. Records without a `[Seed]` replay from the `[View]` seat.
 
-#1 lead 1
-h1: 55 53 64 41 30 20 10
-55 +10 52@L 53@R +5 d d 21@L ...
-end domino 1
-r2: 41 52
-
-#2 jockey 1
-h1: 33 31 21 54 64 22 11
-b3 b4 a 33 ...
-end blocked
-```
-
-### Headers
-| Header | Meaning |
-|---|---|
-| `Event`, `Date` | Optional. The date is written `YYYY.MM.DD`. |
-| `Seat1`, `Seat2` | Player names. |
-| `View` | Whose hidden tiles the record shows: `1`, `2`, or `both`. |
-| `Result` | `1-0` if Seat 1 won the game, `0-1` if Seat 2 won. Leave it out for an unfinished game. |
-| `Mode` | How the game was played in the app: `match` (against the engine), `arena` (bot vs bot) or `table` (moves entered at a real table). |
-| `Seed` | The deal seed for `match` and `arena` games. With it, a replay rebuilds every hand and draw exactly. |
-
-### Hand lines
-| Line | Meaning |
-|---|---|
-| `#n lead s` | Hand n, no auction. Seat s holds the forced lead. |
-| `#n jockey s` | Hand n starts with an auction. Seat s is the jockey. |
-| `h1:` / `h2:` | That seat's seven starting tiles. Leave out a hand you never saw. With both hands (and every draw written with its tile, `d52`), the engine follows the whole game: an all-tiles-visible read, grades for both players, and automatic settling. |
-| moves | Every action in order, separated by spaces. Draws you couldn't see are `d`. |
-| `end domino s` | Seat s went out. |
-| `end blocked` | Nobody could play and the boneyard was empty. |
-| `r1:` / `r2:` | Tiles that seat revealed at the end of the hand, for scoring. |
-| `score a-b, won x-y` | Written by the engine after each hand: chips left in Seat 1's and Seat 2's pools, then the chips each seat won during the hand (bids included). Ignored when a record is read. |
-
-If the game ends during a hand, the end line says so: `end domino 1; game over, seat 1 wins`.
-
-To get a record of a game played in the app, open the game log, press **Record**, then **Copy record** or **Download .sbg**. To replay one, paste it (or open the file) under **Replay a saved game** on the New game screen. Records without a `Seed` replay from the `View` seat only.
+The older record format (`#1 lead 1`, `h1:` lines and one line of moves per hand) still replays, and `record legacy` still writes it. Its bids are in chips (`b3`).
 
 ## Position strings
 A position string describes one position on a single line, for sharing a position to analyze. It works like FEN in chess. The engine does not read position strings yet. For now they are a written format only.
