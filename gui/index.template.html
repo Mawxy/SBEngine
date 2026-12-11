@@ -269,7 +269,7 @@ h3.sub { margin: 4px 0 0; font-size: 0.95rem; }
 .gd.inacc { background: #d1a12a; } .gd.mistake { background: #d5762f; } .gd.blunder { background: var(--bad); }
 .arena-rack .rtile.next .tile-face { stroke: var(--focus); stroke-width: 3; }
 textarea.loadbox { width: 100%; min-height: 110px; font-family: var(--f-mono); font-size: 0.8rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); padding: 8px; }
-textarea.record { width: 100%; min-height: 140px; font-family: var(--f-mono); font-size: 0.8rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); padding: 8px; }
+textarea.record { width: 100%; min-height: 140px; white-space: pre; overflow-x: auto; font-family: var(--f-mono); font-size: 0.8rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); padding: 8px; }
 </style>
 
 <div class="app" id="app">
@@ -428,10 +428,16 @@ const prettyEnd = (e) => String(e || "").replace(/end domino (\d)/, (_, n) => `$
 const fmt = (x, d = 2) => (x >= 0 ? "+" : "−") + Math.abs(x).toFixed(d);
 
 function save() {
-  try { localStorage.setItem(STORE_KEY, JSON.stringify({ log, level: ui.level, example: ui.example, hints: ui.hints, arenaCfg: ui.arenaCfg, evalBar: ui.evalBar })); } catch (e) {}
+  try { localStorage.setItem(STORE_KEY, JSON.stringify({ bidUnits: "points", log, level: ui.level, example: ui.example, hints: ui.hints, arenaCfg: ui.arenaCfg, evalBar: ui.evalBar })); } catch (e) {}
 }
 function load() {
-  try { const v = JSON.parse(localStorage.getItem(STORE_KEY) || "null"); return v && Array.isArray(v.log) ? v : null; } catch (e) { return null; }
+  try {
+    const v = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
+    if (!v || !Array.isArray(v.log)) return null;
+    // Logs saved before bids were typed in points (2026-11-07) bid in chips.
+    if (v.bidUnits !== "points") v.log = v.log.map((c) => c.replace(/^move b(\d+)$/, (_, n) => `move b${+n * 5}`));
+    return v;
+  } catch (e) { return null; }
 }
 
 // ------------------------------------------------------------ tiles (SVG)
@@ -770,7 +776,7 @@ function renderBoard() {
   const c = L.count;
   if (S.phase === "bidding") {
     hud.innerHTML = `<span>${oppName()} <b class="num">${S.oppCount}</b> tiles</span><span>Boneyard <b class="num">${S.boneyard}</b></span>`;
-    box.innerHTML = `<p style="color: var(--felt-muted); text-align: center; max-width: 40ch">Bidding for the lead.${S.bid.by ? ` ${seatName(S.bid.by)} ${S.bid.by === S.me ? "are" : "is"} high at ${S.bid.current}.` : ""}</p>`;
+    box.innerHTML = `<p style="color: var(--felt-muted); text-align: center; max-width: 40ch">Bidding for the lead.${S.bid.by ? ` ${seatName(S.bid.by)} ${S.bid.by === S.me ? "are" : "is"} high at ${S.bid.current * 5}.` : ""}</p>`;
     return;
   }
   hud.innerHTML = `<span class="count">Count <b class="num">${c}</b>${c > 0 && c % 5 === 0 ? ' <span class="scores">scores ' + c + "</span>" : ""}</span>
@@ -941,15 +947,15 @@ function renderActions() {
     const hi = mine ? S.bid.maxMe : S.bid.maxOpp;
     ui.bid = Math.min(Math.max(ui.bid, lo), Math.max(lo, hi));
     if (S.match && !mine) {
-      h += `<h2>Engine's bid</h2><p><span class="thinking"><i></i>The engine is weighing its hand${S.bid.by ? ` against your bid of ${S.bid.current}` : ""}.</span></p>`;
+      h += `<h2>Engine's bid</h2><p><span class="thinking"><i></i>The engine is weighing its hand${S.bid.by ? ` against your bid of ${S.bid.current * 5}` : ""}.</span></p>`;
       el.innerHTML = h; return;
     }
     const who = mine ? "Your" : "Opponent's";
-    h += `<h2>${who} bid<small>${opener ? "opening" : `current bid ${S.bid.current} by ${seatName(S.bid.by)}`}</small></h2>
-      <p>${opener ? "The loser of the last hand opens. A bid of 0 passes and the jockey leads for free." : "Raise by at least 1, or accept and let the high bidder lead."} The jockey's 3-chip credit is applied when they pay.</p>
+    h += `<h2>${who} bid<small>${opener ? "opening" : `current bid ${S.bid.current * 5} by ${seatName(S.bid.by)}`}</small></h2>
+      <p>${opener ? "The loser of the last hand opens. A bid of 0 passes and the jockey leads for free." : "Raise by at least 5, or accept and let the high bidder lead."} Bids are in points (5 per chip). The jockey's 15-point credit is applied when they pay.</p>
       <div class="row">
-        ${lo <= hi ? `<span class="stepper"><button data-act="bid-step" data-d="-1" aria-label="Lower bid">−</button><output class="num">${ui.bid}</output><button data-act="bid-step" data-d="1" aria-label="Raise bid">+</button></span>
-        <button class="btn primary" data-act="bid">${mine ? "Bid" : "Opponent bids"} ${ui.bid}</button>` : ""}
+        ${lo <= hi ? `<span class="stepper"><button data-act="bid-step" data-d="-1" aria-label="Lower bid">−</button><output class="num">${ui.bid * 5}</output><button data-act="bid-step" data-d="1" aria-label="Raise bid">+</button></span>
+        <button class="btn primary" data-act="bid">${mine ? "Bid" : "Opponent bids"} ${ui.bid * 5}</button>` : ""}
         ${opener ? `<button class="btn" data-act="bid-zero">${mine ? "Pass (bid 0)" : "Opponent passes (bid 0)"}</button>` : `<button class="btn" data-act="accept">${mine ? "Accept" : "Opponent accepts"}</button>`}
       </div>
       ${notationBox("b3, b0 or a")}`;
@@ -1051,7 +1057,7 @@ function renderEngine() {
     const mineToAct = S.toMove === S.me;
     h += `<div class="evalhead">${evnum(A.seat1Leads)}<span class="hint">if Seat 1 leads · ${evnum(A.seat2Leads).replace("evalnum", "evalnum small")} if Seat 2 leads</span></div>
       ${bar(A.seat1Leads)}${bar(A.seat2Leads)}
-      <table class="moves"><tr><td>Lead is worth to you</td><td class="v num">${A.leadValue.toFixed(2)} chips</td></tr><tr><td>Your walk-away bid</td><td class="v num">${A.walkAway}</td></tr></table>
+      <table class="moves"><tr><td>Lead is worth to you</td><td class="v num">${A.leadValue.toFixed(2)} chips</td></tr><tr><td>Your walk-away bid</td><td class="v num">${A.walkAway * 5}</td></tr></table>
       ${handHTML(A.hand1, "If Seat 1 leads")}${handHTML(A.hand2, "If Seat 2 leads")}
       ${A.full && A.full.seat1Leads != null ? `<div class="card"><h3>All tiles visible</h3><div class="evalhead">${evnum(A.full.seat1Leads, true)}<span class="hint">if Seat 1 leads</span></div><div class="evalhead">${evnum(A.full.seat2Leads, true)}<span class="hint">if Seat 2 leads</span></div>${handHTML(A.full.hand1, "If Seat 1 leads")}${handHTML(A.full.hand2, "If Seat 2 leads")}</div>` : ""}
       ${A.suggestion && mineToAct ? `<div class="row"><span>Suggested:</span><button class="btn primary mono" data-act="play-move" data-n="${esc(A.suggestion)}">${esc(A.suggestion === "b0" ? "pass (b0)" : A.suggestion === "a" ? "accept" : A.suggestion)}</button></div>` : ""}
@@ -1102,7 +1108,7 @@ function renderHistory() {
       <div class="mv">${hd.moves.map((m) => `<span style="--c: var(${seatVar(m.seat)})" title="${seatName(m.seat)}">${esc(m.n)}${m.pts ? `<em>+${m.pts}</em>` : ""}</span>`).join("") || '<span style="--c: var(--line)">no moves yet</span>'}</div>
       ${hd.end ? `<div class="endline">${esc(prettyEnd(hd.end))}</div>` : ""}`).join("") + `</div>`;
   if (ui.showRecord) {
-    const rec = engine.cmd("record");
+    const rec = engine.cmd("record " + recordDate());
     h += `<textarea class="record" id="record-text" readonly aria-label="Game record">${esc(rec.text || "")}</textarea><div class="row"><button class="btn small" data-act="copy-record">Copy record</button>${TOP_LEVEL ? '<button class="btn small" data-act="download-record">Download .sbg</button>' : ""}<span class="hint" id="copy-status"></span></div>`;
   }
   el.innerHTML = h;
@@ -1157,7 +1163,7 @@ async function startReplay(fullLog, fromFile) {
     let r;
     try { r = eng.cmd(c); } catch (e) { return `The engine could not process "${c}".`; }
     if (!r.ok) {
-      if (w === "reveal" || w === "blocked" || w === "pools") continue;  // settlement lines are optional
+      if (w === "reveal" || w === "blocked" || w === "pools" || w === "jockey") continue;  // settlement lines are optional
       return `Line ${i + 1} (${c}): ${r.error}`;
     }
     logOut.push(c);
@@ -1352,7 +1358,7 @@ function rpEngineHTML() {
       <div class="cards stack"><div class="card"><h3>Seat ${V.seat}'s view</h3>
         <div class="evalhead">${evnum(V.seat1Leads, true)}<span class="hint">if Seat 1 leads</span></div>
         <div class="evalhead">${evnum(V.seat2Leads, true)}<span class="hint">if Seat 2 leads</span></div>
-        <table class="moves"><tr><td>Lead is worth</td><td class="v num">${V.leadValue.toFixed(2)}</td></tr><tr><td>Walk-away bid</td><td class="v num">${V.walkAway}</td></tr></table>
+        <table class="moves"><tr><td>Lead is worth</td><td class="v num">${V.leadValue.toFixed(2)}</td></tr><tr><td>Walk-away bid</td><td class="v num">${V.walkAway * 5}</td></tr></table>
         ${handHTML(V.hand1, "If Seat 1 leads")}${handHTML(V.hand2, "If Seat 2 leads")}</div>
       ${F ? `<div class="card"><h3>All tiles visible</h3>
         <div class="evalhead">${evnum(F.seat1Leads, true)}<span class="hint">if Seat 1 leads</span></div>
@@ -1385,9 +1391,21 @@ function rpEngineHTML() {
   return h;
 }
 
+// Date for a record's [Date] tag: yyyy.MM.dd HH:mm, local time.
+function recordDate() {
+  const d = new Date(), p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}.${p(d.getMonth() + 1)}.${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 // Game record (.sbg) -> command log. Records with a seed replay exactly (games the app dealt);
-// others replay from the recorder's seat.
+// others replay from the recorder's seat. The current format (docs/SBG_FORMAT.md) is read by the
+// engine; older records (one line of moves per hand) are read here.
 function recordToLog(text) {
+  if (/^\s*\[Format\s/m.test(text) || /^#\s*(Game \d+,\s*)?Hand \d+/m.test(text)) {
+    const r = engine.cmd("import\n" + String(text));
+    if (!r.ok) return { error: r.error };
+    return { log: r.log, exact: r.exact, warnings: r.warnings };
+  }
   const tags = {}, hands = [];
   let cur = null;
   for (const raw of String(text).split(/\r?\n/)) {
@@ -1401,7 +1419,8 @@ function recordToLog(text) {
     if ((m = line.match(/^r([12]):\s*(.*)$/))) { cur.reveal = m[2].trim().split(/\s+/).filter(Boolean); continue; }
     if (/^(end\b|game over)/i.test(line)) { cur.end = line; continue; }  // a game can end mid-hand with no domino or block
     if (/^score\b/i.test(line)) continue;  // pools after the hand and chips won in it: informational
-    cur.moves.push(...line.split(/\s+/).filter((t) => t && !/^\+\d+$/.test(t)));
+    // Old records bid in chips; typed moves now bid in points.
+    cur.moves.push(...line.split(/\s+/).filter((t) => t && !/^\+\d+$/.test(t)).map((t) => t.replace(/^b(\d+)$/, (_, n) => `b${+n * 5}`)));
   }
   if (!hands.length) return { error: "No hands found. Paste a game record (.sbg), the text from Record in the game log." };
   const view = tags.View === "2" ? 2 : 1, mode = tags.Mode || "", log = [];
@@ -1423,7 +1442,7 @@ function recordToLog(text) {
 }
 
 function downloadRecord() {
-  const text = engine.cmd("record").text || "";
+  const text = engine.cmd("record " + recordDate()).text || "";
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
   a.download = `spectacular-bid-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.sbg`;
@@ -1462,7 +1481,11 @@ document.addEventListener("click", (e) => {
     case "load-game": {
       const res = recordToLog(($("load-text") || {}).value || "");
       if (res.error) { ui.error = res.error; renderActions(); break; }
-      startReplay(res.log, true).then((err) => { if (err) { ui.error = err; renderActions(); } else if (!res.exact) { ui.info = ""; } });
+      startReplay(res.log, true).then((err) => {
+        if (err) { ui.error = err; renderActions(); }
+        else if (res.warnings && res.warnings.length) { ui.info = res.warnings.join(" "); renderActions(); }
+        else if (!res.exact) { ui.info = ""; }
+      });
       break;
     }
     case "rp-exit": exitReplay(); break;
@@ -1516,7 +1539,7 @@ document.addEventListener("click", (e) => {
     case "blocked": send("blocked"); break;
     case "cancel": ui.picker = null; ui.pending = null; ui.error = ""; render(); break;
     case "bid-step": ui.bid += +el.dataset.d; renderActions(); break;
-    case "bid": send(`move b${ui.bid}`); break;
+    case "bid": send(`move b${ui.bid * 5}`); break;  // bids are typed in points
     case "bid-zero": send("move b0"); break;
     case "accept": send("move a"); break;
     case "play-move": if (S.phase === "bidding" || (S.phase === "play" && S.toMove === S.me)) send(`move ${el.dataset.n}`); break;
