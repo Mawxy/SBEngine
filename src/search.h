@@ -43,7 +43,8 @@ struct SearchParams {
     double win_value = 60.0;    // chips credited for winning the game mid-hand
     // Game equity instead of chips. Lines are scored by the chance of winning the GAME
     // when the hand ends (match equity table at the end pools and next jockey), and bids
-    // by the equity of winning the lead at each price. jockey_value and win_value are not
+    // by the equity of winning the lead at each price. Late in the game the price that the
+    // decision turns on is searched with the pools as they are after paying it. jockey_value and win_value are not
     // used (the table already prices both). Values are then in equity points:
     // 100 * (P(I win) - P(opponent wins)) / 2, so +3.0 means about a 53% game.
     bool equity = false;
@@ -51,6 +52,11 @@ struct SearchParams {
     // Self-play measured the real lead value at about 0.4x the raw estimate, so bid
     // decisions shrink the gap between "I lead" and "they lead" by this factor.
     double bid_calibration = 0.4;
+    // The opening bid. False (default): the lowest bid, 1, then raises of 1. True: the rule of
+    // 2026-11-10, open at 2 when the walk-away is even so that raises of 2 land on it exactly.
+    // The long bid audit of 2026-11-11 (table6) had opening at 1 ahead by 1.0 point (se 0.3) over
+    // 24,747 such decisions. Kept as a switch so the two can be played against each other.
+    bool open_on_parity = false;
     // Learned models (defaults: whatever the front end loaded; see models.h).
     const Mlp* bid_model = models().bid;    // replaces the calibrated PIMC lead value
     const Mlp* info_model = models().info;  // blended into root move values
@@ -126,7 +132,7 @@ struct BidEval {
     Outcome if_i_lead;        // hand outcome for me if I lead (my best lead)
     Outcome if_opp_leads;     // hand outcome for me if the opponent leads
     int walk_away = 0;        // highest bid worth reaching in a bidding war
-    Action suggestion;
+    Action suggestion;        // my action now. As opener: the lowest bid (1), raised in steps while each raise is worth it
 };
 
 // Alpha-beta searcher over one perfect-information Game.
@@ -158,7 +164,7 @@ private:
         int8_t depth = -1;
         int8_t bound = 0;  // 1 exact, 2 lower, 3 upper
         int8_t tile = -1;
-        int8_t target = -1;
+        int8_t target = -1;  // best move's target as an end code (tt_target_code in search.cpp), not an arm index
     };
 
     int negamax(const Game& g, int depth, int alpha, int beta, int ply);

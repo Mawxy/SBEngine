@@ -1,6 +1,7 @@
 #include "session.h"
 
 #include "met.h"
+#include "sbg.h"
 
 #include <algorithm>
 #include <cctype>
@@ -85,7 +86,7 @@ std::string move_code(const Layout& before, const Diagram& g, const Action& a, i
             return tile_code(a.tile) + target_code(before, g, a.target, hint.dir);
         case Action::Draw: return drawn >= 0 ? "d" + tile_code(drawn) : "d";
         case Action::Pass: return "p";
-        case Action::Bid: return "b" + std::to_string(a.bid);
+        case Action::Bid: return "b" + std::to_string(a.bid * 5);  // bids are written in points
         case Action::Accept: return "a";
     }
     return "?";
@@ -118,10 +119,15 @@ bool parse_move(const std::string& raw, const Layout& l, const Diagram& g, Actio
         return true;
     }
     if (s[0] == 'b') {
-        if (s.size() < 2 || s.size() > 4) return err = "bad bid: " + s, false;
-        for (size_t i = 1; i < s.size(); ++i)
-            if (!std::isdigit(static_cast<unsigned char>(s[i]))) return err = "bad bid: " + s, false;
-        out = Action::make_bid(std::stoi(s.substr(1)));
+        // Bids are in points (b15 = 3 chips), as in the .sbg shorthand. A trailing c means chips (b3c = b15).
+        const bool chips = s.size() > 2 && (s.back() == 'c' || s.back() == 'C');
+        const std::string n = s.substr(1, s.size() - 1 - (chips ? 1 : 0));
+        if (n.empty() || n.size() > 3) return err = "bad bid: " + s, false;
+        for (char c : n)
+            if (!std::isdigit(static_cast<unsigned char>(c))) return err = "bad bid: " + s, false;
+        const int v = std::stoi(n);
+        if (!chips && v % 5) return err = "bids are in points, a multiple of 5 (b15), or chips with a c (b3c): " + s, false;
+        out = Action::make_bid(chips ? v : v / 5);
         return true;
     }
 
@@ -312,6 +318,146 @@ bool parse_tiles(const std::vector<std::string>& args, size_t from, size_t to, T
     return true;
 }
 
+// ---------------------------------------------------------------- bare positions
+// External protocols (OBDP) send only my hand and a list of open-end pips. To search
+// it, build a layout with those open ends from tiles that are not in my hand: a line
+// for two ends, a spinner with one arm per end for three or four. Chains use no
+// doubles and are as short as possible, so as few tiles as possible are marked played.
+
+bool chain_dfs(int cur, int to, int depth, TileMask& used, std::vector<int>& path) {
+    if (depth == 0) return cur == to;
+    for (int x = 0; x < kNumPips; ++x) {
+        if (x == cur) continue;
+        const int t = tile_id(cur, x);
+        if (used & tile_bit(t)) continue;
+        used |= tile_bit(t);
+        path.push_back(t);
+        if (chain_dfs(x, to, depth - 1, used, path)) return true;
+        used &= ~tile_bit(t);
+        path.pop_back();
+    }
+    return false;
+}
+
+bool chain(int from, int to, TileMask& used, std::vector<int>& path) {
+    for (int d = 1; d <= 4; ++d) {
+        path.clear();
+        if (chain_dfs(from, to, d, used, path)) return true;
+    }
+    return false;
+}
+
+// Extend arm `arm` of L along path (path[0] is already on it when start == 1).
+bool extend_arm(Layout& L, int arm, const std::vector<int>& path, size_t start) {
+    for (size_t i = start; i < path.size(); ++i) {
+        if (!L.is_legal(path[i], arm)) return false;
+        L.play(path[i], arm);
+    }
+    return true;
+}
+
+bool layout_from_ends(const std::vector<int>& ends, TileMask hand, Layout& out, std::string& err) {
+    out = Layout{};
+    if (ends.empty()) return true;
+    if (ends.size() == 2) {
+        TileMask used = hand;
+        std::vector<int> path;
+        if (!chain(ends[0], ends[1], used, path)) return err = "cannot build a line with those ends", false;
+        Layout L;
+        L.play(path[0], kTargetLead);
+        const int grow = tile_other(path[0], ends[0]);
+        int arm = L.arm(0).pip == grow ? 0 : 1;
+        if (!extend_arm(L, arm, path, 1)) return err = "line build failed", false;
+        out = L;
+        return true;
+    }
+    if (ends.size() == 3 || ends.size() == 4) {
+        for (int s = 0; s < kNumPips; ++s) {
+            const int sp = tile_id(s, s);
+            if (hand & tile_bit(sp)) continue;
+            TileMask used = hand | tile_bit(sp);
+            std::vector<std::vector<int>> paths(ends.size());
+            bool ok = true;
+            for (size_t i = 0; i < ends.size() && ok; ++i) ok = chain(s, ends[i], used, paths[i]);
+            if (!ok) continue;
+            Layout L;
+            L.play(sp, kTargetLead);
+            for (size_t i = 0; i < ends.size() && ok; ++i) {
+                if (!L.is_legal(paths[i][0], kTargetSpinner)) { ok = false; break; }
+                L.play(paths[i][0], kTargetSpinner);
+                ok = extend_arm(L, L.arm_count() - 1, paths[i], 1);
+            }
+            if (!ok) continue;
+            out = L;
+            return true;
+        }
+        return err = "cannot build a spinner with those ends", false;
+    }
+    return err = "need 0, 2, 3 or 4 open ends", false;
+}
+
+// Direction letters (L/R/U/D, as BotArena's .sbg arrows) for each of our arms.
+bool dir_in_use(const std::array<char, 4>& dir, const Layout& L, char d) {
+    for (int i = 0; i < L.arm_count(); ++i)
+        if (dir[i] == d) return true;
+    return false;
+}
+
+char next_free_dir(const std::array<char, 4>& dir, const Layout& L) {
+    for (char c : std::string("LRUD"))
+        if (!dir_in_use(dir, L, c)) return c;
+    return '?';
+}
+
+// Rebuild the layout from the tiles played this hand, in order. Each token is a tile, then
+// optionally the arm it went on (C, L, R, U, D). The arm is followed when it fits; otherwise
+// the first end the tile fits is used (BotArena's turn prompts are not always consistent).
+bool layout_from_plays(const std::vector<std::string>& toks, TileMask hand, Layout& L, std::array<char, 4>& dir,
+                       std::string& err) {
+    L = Layout{};
+    dir.fill('?');
+    for (const std::string& tok : toks) {
+        const int t = tok.size() >= 2 ? parse_tile(tok.substr(0, 2)) : -1;
+        if (t < 0) return err = "bad play: " + tok, false;
+        if (hand & tile_bit(t)) return err = "tile " + tile_code(t) + " is both in your hand and on the board", false;
+        if (L.played() & tile_bit(t)) return err = "tile " + tile_code(t) + " was played twice", false;
+        const char d = tok.size() > 2 ? static_cast<char>(std::toupper(static_cast<unsigned char>(tok[2]))) : 'X';
+        if (L.empty()) {
+            L.play(t, kTargetLead);
+            if (!is_double(t)) {
+                const int left = tok[0] - '0';  // a lead is written as it lies, left pip first
+                const int i = L.arm(0).pip == left ? 0 : 1;
+                dir[i] = 'L';
+                dir[1 - i] = 'R';
+            }
+            continue;
+        }
+        int target = -1;
+        for (int i = 0; i < L.arm_count() && target < 0; ++i)
+            if (dir[i] == d && L.is_legal(t, i)) target = i;
+        if (target < 0 && L.is_legal(t, kTargetSpinner) && (d == 'X' || d == 'C' || !dir_in_use(dir, L, d)))
+            target = kTargetSpinner;
+        for (int i = 0; i < L.arm_count() && target < 0; ++i)
+            if (L.is_legal(t, i)) target = i;
+        if (target < 0 && L.is_legal(t, kTargetSpinner)) target = kTargetSpinner;
+        if (target < 0) return err = "the play " + tok + " does not fit the board", false;
+        const bool had_spinner = L.has_spinner();
+        if (target == kTargetSpinner) {
+            const char nd = (d == 'L' || d == 'R' || d == 'U' || d == 'D') && !dir_in_use(dir, L, d) ? d : next_free_dir(dir, L);
+            L.play(t, target);
+            dir[L.arm_count() - 1] = nd;
+        } else {
+            const char other = L.arm_count() == 2 ? dir[1 - target] : '?';
+            L.play(t, target);
+            if (!had_spinner && L.has_spinner()) {  // a double on a line end became the spinner
+                dir.fill('?');
+                dir[0] = other;
+            }
+        }
+    }
+    return true;
+}
+
 const char* phase_name(Phase p) {
     switch (p) {
         case Phase::Bidding: return "bidding";
@@ -324,15 +470,178 @@ const char* phase_name(Phase p) {
 
 }  // namespace
 
+// ---------------------------------------------------------------- .sbg move shape
+
+namespace {
+
+// How a play is written in a .sbg record: pips in layout order and the arm arrow.
+struct PlayShape {
+    int8_t pa = -1, pb = -1, arrow = -1;
+    bool spinner = false;
+};
+
+PlayShape play_shape(const Layout& before, const Diagram& g, const Action& a, PlayHint hint) {
+    PlayShape ps;
+    const int t = a.tile;
+    const auto i8 = [](int x) { return static_cast<int8_t>(x); };
+    ps.spinner = is_double(t) && !before.has_spinner();
+    if (a.target == kTargetLead || before.empty()) {
+        if (is_double(t)) {
+            ps.pa = ps.pb = i8(tile_hi(t));
+            ps.arrow = 4;
+        } else {
+            ps.pa = i8(hint.flip ? tile_lo(t) : tile_hi(t));  // left pip first
+            ps.pb = i8(tile_other(t, ps.pa));
+            ps.arrow = 5;
+        }
+        return ps;
+    }
+    int d, v;
+    if (a.target == kTargetSpinner) {
+        d = (hint.dir >= 0 && (g.spinner_sides() & (1 << hint.dir))) ? hint.dir : g.next_spinner_dir();
+        v = before.spinner_pip();
+    } else {
+        d = g.dir[a.target];
+        v = before.arm(a.target).pip;
+    }
+    const int out = is_double(t) ? v : tile_other(t, v);
+    // Right and up arms: [matching-outward]. Left and down arms: [outward-matching].
+    const bool in_first = d == kDirR || d == kDirU;
+    ps.pa = i8(in_first ? v : out);
+    ps.pb = i8(in_first ? out : v);
+    ps.arrow = i8(d < 0 ? 0 : d);
+    return ps;
+}
+
+// Neither player can play and the boneyard is empty: the hand is blocked (not ended by a payment).
+bool stuck(const Game& g) { return !g.layout().empty() && g.boneyard_size() == 0 && !g.can_play(0) && !g.can_play(1); }
+
+}  // namespace
+
 // ---------------------------------------------------------------- session
 
+std::string engine_name(bool equity) {
+    if (models().eval) return equity ? "Flightline N+" : "Flightline N";
+    return equity ? "Flightline N- (equity)" : "Flightline N-";  // equity without the networks is not one of the three bots
+}
+
 std::string Session::command(const std::string& line) {
+    if (line.rfind("import", 0) == 0 && (line.size() == 6 || std::isspace(static_cast<unsigned char>(line[6])))) {
+        // import <.sbg text>: the record as a command log (replayed by the front end).
+        const SbgImport r = sbg_import(line.substr(std::min<size_t>(line.size(), 7)));
+        if (!r.ok) return err_json(r.error);
+        std::string s = "{\"ok\":true,\"exact\":" + std::string(r.exact ? "true" : "false") + ",\"log\":[";
+        for (size_t i = 0; i < r.log.size(); ++i) s += (i ? "," : "") + q(r.log[i]);
+        s += "],\"warnings\":[";
+        for (size_t i = 0; i < r.warnings.size(); ++i) s += (i ? "," : "") + q(r.warnings[i]);
+        return s + "]}";
+    }
     const std::vector<std::string> args = split(line);
     if (args.empty()) return err_json("empty command");
     const std::string& cmd = args[0];
 
+    if (cmd == "position") {
+        // position <my tiles> ends <pips...> [opp <n>] [pools <mine> <theirs>] [search <dets> <nodes> <seed>]
+        // A bare position with no history (see layout_from_ends). Replies with the engine's move.
+        TileMask hand = 0;
+        std::vector<int> ends;
+        std::vector<std::string> plays;
+        bool use_plays = false;
+        int opp_n = -1, bone_n = -1, pool_me = 30, pool_opp = 30, dets = 32;
+        long long nodes = 20000;
+        unsigned long long seed = 1;
+        std::string mode = "hand", err;
+        for (size_t i = 1; i < args.size(); ++i) {
+            const std::string& w = args[i];
+            if (w == "ends" || w == "opp" || w == "pools" || w == "search" || w == "plays" || w == "bone") {
+                mode = w;
+                use_plays |= w == "plays";
+                continue;
+            }
+            if (mode == "hand") {
+                const int t = parse_tile(w);
+                if (t < 0 || (hand & tile_bit(t))) return err_json("bad or duplicate tile: " + w);
+                hand |= tile_bit(t);
+            } else if (mode == "ends") {
+                if (w.size() != 1 || w[0] < '0' || w[0] > '6') return err_json("bad end: " + w);
+                ends.push_back(w[0] - '0');
+            } else if (mode == "plays") {
+                plays.push_back(w);
+            } else if (mode == "bone") {
+                bone_n = std::atoi(w.c_str());
+            } else if (mode == "opp") {
+                opp_n = std::atoi(w.c_str());
+            } else if (mode == "pools") {
+
+                pool_me = std::atoi(w.c_str());
+                if (i + 1 < args.size()) pool_opp = std::atoi(args[++i].c_str());
+            } else if (mode == "search") {
+                dets = std::max(1, std::atoi(w.c_str()));
+                if (i + 1 < args.size()) nodes = std::max(100LL, std::atoll(args[++i].c_str()));
+                if (i + 1 < args.size()) seed = std::strtoull(args[++i].c_str(), nullptr, 10);
+            }
+        }
+        if (!hand) return err_json("no tiles in hand");
+        Layout L;
+        std::array<char, 4> dir;
+        dir.fill('?');
+        if (use_plays) {
+            if (!layout_from_plays(plays, hand, L, dir, err)) return err_json(err);
+        } else {
+            if (!layout_from_ends(ends, hand, L, err)) return err_json(err);
+            if (!L.has_spinner()) {
+                for (int i = 0; i < L.arm_count(); ++i) dir[i] = !ends.empty() && L.arm(i).pip == ends[0] && (i == 0 || dir[0] != 'L') ? 'L' : 'R';
+                if (L.arm_count() == 2 && dir[0] == dir[1]) dir[1] = dir[0] == 'L' ? 'R' : 'L';
+            } else {
+                for (int i = 0; i < L.arm_count(); ++i) dir[i] = "LRUD"[i];
+            }
+        }
+        const int unknown_n = kNumTiles - tile_count(hand) - tile_count(L.played());
+        if (opp_n <= 0 && bone_n >= 0) opp_n = unknown_n - bone_n;
+        View v(0);
+        v.new_game();
+        v.set_pools(std::max(1, pool_me), std::max(1, pool_opp));
+        v.set_position(hand, L, opp_n > 0 ? opp_n : tile_count(hand), 0);
+        SearchParams p;
+        p.equity = equity_;
+        p.determinizations = dets;
+        p.nodes_per_det = nodes;
+        p.seed = seed;
+        const Action a = choose_action(v, p);
+        std::string s = "{\"ok\":true,\"layout\":" + q(L.to_string()) + ",\"action\":";
+        if (a.kind != Action::Play) return s + q(a.kind == Action::Draw ? "draw" : "pass") + "}";
+        Layout after = L;
+        after.play(a.tile, a.target);
+        const int c = after.count();
+        const int end_pip = a.target == kTargetLead ? -1 : a.target == kTargetSpinner ? L.spinner_pip() : L.arm(a.target).pip;
+        const char d = a.target == kTargetLead ? 'C' : a.target == kTargetSpinner ? next_free_dir(dir, L) : dir[a.target];
+        return s + "\"play\",\"tile\":" + q(tile_code(a.tile)) + ",\"endPip\":" + std::to_string(end_pip) +
+               ",\"dir\":" + q(std::string(1, d)) +
+               ",\"points\":" + std::to_string(c > 0 && c % 5 == 0 ? c : 0) + ",\"countAfter\":" + std::to_string(c) + "}";
+    }
+    if (cmd == "id") {
+        const std::string name = engine_name(equity_);
+        return "{\"ok\":true,\"name\":" + q(name) + ",\"version\":" + q(kEngineVersion) + ",\"full\":" + q(name + " v" + kEngineVersion) +
+               ",\"nnue\":" + (models().eval ? "true" : "false") + ",\"equity\":" + (equity_ ? "true" : "false") +
+               ",\"models\":" + q(models().description) + "}";
+    }
+    if (cmd == "equity") {
+        // equity [on|off]: play and analyze by game equity (the chance of winning the game)
+        // instead of chips. An engine setting, not part of the game: it is not logged and
+        // stays on through new games.
+        if (args.size() > 1) {
+            if (args[1] != "on" && args[1] != "off") return err_json("usage: equity [on|off]");
+            equity_ = args[1] == "on";
+        }
+        return std::string("{\"ok\":true,\"equity\":") + (equity_ ? "true" : "false") + "}";
+    }
     if (cmd == "state") return state_json(args.size() > 1 ? std::atoi(args[1].c_str()) : 0);
-    if (cmd == "record") return "{\"ok\":true,\"text\":" + q(record_text()) + "}";
+    if (cmd == "record") {
+        if (args.size() > 1 && args[1] == "legacy") return "{\"ok\":true,\"text\":" + q(legacy_record_text()) + "}";
+        std::string date;
+        for (size_t i = 1; i < args.size(); ++i) date += (i > 1 ? " " : "") + args[i];
+        return "{\"ok\":true,\"text\":" + q(record_text(date)) + "}";
+    }
     if (cmd == "analyze") {
         if (!started_ || hands_.empty()) return err_json("nothing to analyze");
         const int dets = args.size() > 1 ? std::max(1, std::atoi(args[1].c_str())) : 32;
@@ -358,6 +667,7 @@ std::string Session::command(const std::string& line) {
             return err_json("it is not the engine's turn");
         const View& bv = game_.to_move() == me_ ? view_ : bot_view_;
         SearchParams p;
+        p.equity = equity_;
         p.determinizations = args.size() > 1 ? std::max(1, std::atoi(args[1].c_str())) : 32;
         p.nodes_per_det = args.size() > 2 ? std::max(100LL, std::atoll(args[2].c_str())) : 20000;
         p.seed = args.size() > 3 ? std::strtoull(args[3].c_str(), nullptr, 10) : 1;
@@ -423,7 +733,8 @@ std::string Session::exec(const std::vector<std::string>& args) {
         game_.next_hand(rng_);
         return begin_match_hand();
     }
-    if (match_ && (cmd == "hand" || cmd == "reveal" || cmd == "blocked" || cmd == "pools"))
+    if (match_ && (cmd == "hand" || cmd == "reveal" || cmd == "blocked" || cmd == "pools" || cmd == "jockey" || cmd == "misplay" ||
+                   cmd == "bogus" || cmd == "expose" || cmd == "adjust"))
         return "the engine deals and settles hands in this mode";
     return exec_rest(args);
 }
@@ -509,9 +820,18 @@ std::string Session::exec_rest(const std::vector<std::string>& args) {
                    (jockey >= 0 ? " jockey " + std::to_string(jockey + 1) : " lead " + std::to_string(leader + 1));
         h.my_hand = m;
         h.opp_hand = om;
+        h.lead_seat = static_cast<int8_t>(jockey >= 0 ? -1 : leader);
+        h.jockey = static_cast<int8_t>(jockey);
         h.start_pools[0] = view_.pool(0);
         h.start_pools[1] = view_.pool(1);
         hands_.push_back(h);
+        return "";
+    }
+    // Allowed before the first hand: a record can start on a bidding hand.
+    if (cmd == "jockey") {
+        if (args.size() != 2 || args[1].size() != 1 || args[1][0] < '0' || args[1][0] > '2') return "usage: jockey <0|1|2>";
+        if (view_.phase() != Phase::HandOver) return "the jockey can only be set between hands";
+        view_.set_jockey(args[1][0] - '1');
         return "";
     }
     if (hands_.empty()) return "enter your hand first";
@@ -521,9 +841,11 @@ std::string Session::exec_rest(const std::vector<std::string>& args) {
         return exec_move(args[1]);
     }
     if (cmd == "blocked") {
+        if (hands_.back().end_kind == 2) return "";  // already blocked (both hands known: the game saw it)
         if (view_.phase() != Phase::Play || view_.boneyard_size() > 0) return "a hand can only block with an empty boneyard";
         view_.end_hand(HandEnd::Blocked, -1);
-        hands_.back().end = "end blocked";
+        hands_.back().held[me_] = view_.my_hand(), hands_.back().held_known[me_] = true;
+        finish_hand_record(2, -1);
         return "";
     }
     if (cmd == "reveal") {
@@ -538,6 +860,8 @@ std::string Session::exec_rest(const std::vector<std::string>& args) {
         view_.settle(m);
         settled_ = true;
         hands_.back().revealed = m;
+        hands_.back().held[1 - me_] = m, hands_.back().held_known[1 - me_] = true;
+        finish_hand_record(hands_.back().end_kind, hands_.back().end_seat);  // a payout can end the game
         return "";
     }
     if (cmd == "pools") {
@@ -545,7 +869,114 @@ std::string Session::exec_rest(const std::vector<std::string>& args) {
         view_.set_pools(std::atoi(args[1].c_str()), std::atoi(args[2].c_str()));
         return "";
     }
+    // Irregularities (bare minimum: see docs/SBG_FORMAT.md).
+    const auto arrow_of = [](const std::string& d, int tile) -> int {
+        if (d.size() != 1) return -1;
+        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(d[0])));
+        if (c == 'c') return is_double(tile) ? 4 : 5;
+        return dir_from_letter(c);
+    };
+    const auto pips_of = [](const std::string& t, int8_t& a, int8_t& b) {
+        std::string dg;
+        for (char c : t)
+            if (std::isdigit(static_cast<unsigned char>(c))) dg += c;
+        a = static_cast<int8_t>(dg[0] - '0');
+        b = static_cast<int8_t>(dg[1] - '0');
+    };
+    const bool in_play = view_.phase() == Phase::Play || view_.phase() == Phase::Bidding;
+    HandRec& hr = hands_.back();
+    if (cmd == "misplay" || cmd == "bogus") {
+        const int t = args.size() == 3 ? parse_tile(args[1]) : -1;
+        const int ar = t >= 0 ? arrow_of(args[2], t) : -1;
+        if (t < 0 || ar < 0) return "usage: " + cmd + " <tile> <L|R|U|D|C>";
+        if (view_.phase() != Phase::Play) return "no play expected now";
+        const int who = view_.to_move();
+        Note n{hr.moves.size(), cmd == "bogus" ? Note::Bogus : Note::Misplay, static_cast<int8_t>(who), static_cast<int8_t>(who)};
+        pips_of(args[1], n.pa, n.pb);
+        n.arrow = static_cast<int8_t>(ar);
+        hr.notes.push_back(n);
+        if (cmd == "bogus") {
+            // The table no longer follows the rules: stop the hand here. The next hand starts from
+            // pools and jockey set by the record (pools, jockey).
+            view_.end_hand(HandEnd::None, -1);
+            if (opp_view_ok_) bot_view_.end_hand(HandEnd::None, -1);
+            full_ok_ = opp_view_ok_ = false;
+            settled_ = true;
+            finish_hand_record(4, who);
+        }
+        return "";
+    }
+    if (cmd == "expose") {
+        const int t = args.size() == 3 ? parse_tile(args[2]) : -1;
+        if (t < 0 || (args[1] != "1" && args[1] != "2")) return "usage: expose <seat> <tile>";
+        const int seat = args[1][0] - '1';
+        Note n{hr.moves.size(), Note::Expose, static_cast<int8_t>(seat), static_cast<int8_t>(in_play ? view_.to_move() : seat)};
+        n.pa = static_cast<int8_t>(tile_lo(t)), n.pb = static_cast<int8_t>(tile_hi(t));
+        hr.notes.push_back(n);
+        return "";
+    }
+    if (cmd == "adjust") {
+        if (args.size() != 4 || (args[2] != "1" && args[2] != "2")) return "usage: adjust <miscount|correct|muggins|penalty> <seat> <points>";
+        const int seat = args[2][0] - '1';
+        const int pts = std::atoi(args[3].c_str());
+        const std::string& k = args[1];
+        if (k == "miscount") {
+            HistMove* last = nullptr;
+            for (auto it = hr.moves.rbegin(); it != hr.moves.rend() && !last; ++it)
+                if (it->kind == Action::Play) last = &*it;
+            if (!last || last->seat != seat + 1) return "miscount: that seat made no play to claim for";
+            const int was = last->claimed >= 0 ? last->claimed : last->points;
+            last->claimed = pts;
+            transfer(seat, pts - was);
+            return "";
+        }
+        Note::Kind nk;
+        if (k == "correct") nk = Note::Correct;
+        else if (k == "muggins") nk = Note::Muggins;
+        else if (k == "penalty") nk = Note::Penalty;
+        else return "adjust: kind is miscount, correct, muggins or penalty";
+        Note n{hr.moves.size(), nk, static_cast<int8_t>(seat), static_cast<int8_t>(in_play ? view_.to_move() : seat)};
+        n.points = pts;
+        hr.notes.push_back(n);
+        transfer(seat, pts);
+        return "";
+    }
     return "unknown command: " + cmd;
+}
+
+void Session::transfer(int seat, int points) {
+    // Off-board points to `seat` (negative: taken back), paid in chips from the other pool.
+    const int chips = (points + (points >= 0 ? 2 : -2)) / 5;
+    if (!chips) return;
+    int p[2] = {view_.pool(0), view_.pool(1)};
+    const int o = 1 - seat;
+    p[o] = std::max(0, p[o] - chips);
+    view_.set_pools(p[0], p[1]);
+    if (opp_view_ok_) bot_view_.set_pools(p[0], p[1]);
+    if (full_ok_) {
+        full_.set_pools(p[0], p[1]);
+        if (p[0] <= 0 || p[1] <= 0) full_ok_ = opp_view_ok_ = false;
+    }
+    if (view_.phase() == Phase::GameOver) finish_hand_record(hands_.back().end_kind ? hands_.back().end_kind : 3, hands_.back().end_seat);
+}
+
+void Session::finish_hand_record(int8_t end_kind, int end_seat) {
+    HandRec& h = hands_.back();
+    if (h.end_kind == 0) {
+        h.end_kind = end_kind;
+        h.end_seat = static_cast<int8_t>(end_seat);
+    }
+    switch (h.end_kind) {
+        case 1: h.end = "end domino " + std::to_string(h.end_seat + 1); break;
+        case 2: h.end = "end blocked"; break;
+        case 4: h.end = "end bogus"; break;
+        default: h.end.clear();
+    }
+    const Phase ph = match_ ? game_.phase() : view_.phase();
+    if (ph == Phase::GameOver) {
+        const int w = match_ ? game_.winner() : view_.winner();
+        h.end += (h.end.empty() ? "" : "; ") + std::string("game over, seat ") + std::to_string(w + 1) + " wins";
+    }
 }
 
 std::string Session::begin_match_hand() {
@@ -563,6 +994,9 @@ std::string Session::begin_match_hand() {
                (game_.jockey() >= 0 ? " jockey " + std::to_string(game_.jockey() + 1)
                                     : " lead " + std::to_string(game_.to_move() + 1));
     h.my_hand = game_.hand(me_);
+    h.jockey = static_cast<int8_t>(game_.jockey());
+    h.lead_seat = static_cast<int8_t>(game_.jockey() >= 0 ? -1 : game_.to_move());
+    if (arena_) h.opp_hand = game_.hand(1 - me_);  // bot vs bot: the referee knows both hands
     h.start_pools[0] = game_.pool(0);
     h.start_pools[1] = game_.pool(1);
     hands_.push_back(h);
@@ -602,7 +1036,17 @@ std::string Session::exec_match_move(const std::string& code) {
     bot_view_.observe(who, a, who != me_ ? d : -1);
     Action ca = a;
     if (a.kind == Action::Play) ca.target = static_cast<int8_t>(ct);
-    hands_.back().moves.push_back(HistMove{who + 1, move_code(before, dg, a, who == me_ ? d : -1, hint), pts, move_code(before, dg, ca)});
+    {
+        HistMove hm{who + 1, move_code(before, dg, a, (who == me_ || arena_) ? d : -1, hint), pts, move_code(before, dg, ca)};
+        hm.kind = static_cast<int8_t>(a.kind);
+        hm.bid = a.bid;
+        if (a.kind == Action::Draw) hm.drawn = static_cast<int8_t>((who == me_ || arena_) ? d : -1);
+        if (a.kind == Action::Play) {
+            const PlayShape ps = play_shape(before, dg, a, hint);
+            hm.pa = ps.pa, hm.pb = ps.pb, hm.arrow = ps.arrow, hm.spinner = ps.spinner;
+        }
+        hands_.back().moves.push_back(hm);
+    }
 
     if (game_.phase() == Phase::HandOver || game_.phase() == Phase::GameOver) {
         for (View* v : {&view_, &bot_view_}) {
@@ -611,11 +1055,12 @@ std::string Session::exec_match_move(const std::string& code) {
             v->set_pools(game_.pool(0), game_.pool(1));
         }
         HandRec& h = hands_.back();
-        h.end = game_.last_hand_end() == HandEnd::Domino ? "end domino " + std::to_string(game_.jockey() + 1)
-              : game_.last_hand_end() == HandEnd::Blocked ? "end blocked" : "";
-        if (game_.phase() == Phase::GameOver)
-            h.end += (h.end.empty() ? "" : "; ") + std::string("game over, seat ") + std::to_string(game_.winner() + 1) + " wins";
         h.revealed = game_.hand(1 - me_);
+        for (int p = 0; p < 2; ++p) h.held[p] = game_.hand(p), h.held_known[p] = true;
+        // What ended it: the last tile played (domino), a pass (block), or a payment that emptied a pool.
+        if (a.kind == Action::Play && game_.hand(who) == 0) finish_hand_record(1, who);
+        else if (stuck(game_)) finish_hand_record(2, -1);
+        else finish_hand_record(3, -1);
     }
     return "";
 }
@@ -697,7 +1142,15 @@ std::string Session::exec_move(const std::string& code) {
         Action ca = a;
         if (a.kind == Action::Play) ca.target = static_cast<int8_t>(ct);
         const int shown = who == me_ ? drawn : (full_ok_ ? opp_drawn : -1);
-        hands_.back().moves.push_back(HistMove{who + 1, move_code(before, diag_, a, shown, hint), pts, move_code(before, diag_, ca)});
+        HistMove hm{who + 1, move_code(before, diag_, a, shown, hint), pts, move_code(before, diag_, ca)};
+        hm.kind = static_cast<int8_t>(a.kind);
+        hm.bid = a.bid;
+        if (a.kind == Action::Draw) hm.drawn = static_cast<int8_t>(shown);
+        if (a.kind == Action::Play) {
+            const PlayShape ps = play_shape(before, diag_, a, hint);
+            hm.pa = ps.pa, hm.pb = ps.pb, hm.arrow = ps.arrow, hm.spinner = ps.spinner;
+        }
+        hands_.back().moves.push_back(hm);
     }
     if (a.kind == Action::Play) diag_.play(before, a.tile, a.target, hint);
     if (full_ok_) full_.apply(a);  // same arm as my view (equal arms are one choice to the engine, not to the table)
@@ -712,14 +1165,15 @@ std::string Session::exec_move(const std::string& code) {
         hands_.back().revealed = full_.hand(1 - me_);
     }
 
-    if (view_.phase() == Phase::HandOver || view_.phase() == Phase::GameOver) {
-        if (view_.last_hand_end() == HandEnd::Domino && view_.jockey() == who && a.kind == Action::Play)
-            hands_.back().end = "end domino " + std::to_string(who + 1);
-        else if (view_.last_hand_end() == HandEnd::Blocked)
-            hands_.back().end = "end blocked";
-        if (view_.phase() == Phase::GameOver)
-            hands_.back().end += (hands_.back().end.empty() ? "" : "; ") + std::string("game over, seat ") +
-                                 std::to_string(view_.winner() + 1) + " wins";
+    if ((view_.phase() == Phase::HandOver || view_.phase() == Phase::GameOver) && hands_.back().end_kind == 0) {
+        HandRec& h = hands_.back();
+        h.held[me_] = view_.my_hand(), h.held_known[me_] = true;
+        if (full_ok_) h.held[1 - me_] = full_.hand(1 - me_), h.held_known[1 - me_] = true;
+        const bool out = a.kind == Action::Play && (who == me_ ? view_.my_hand() == 0 : view_.opp_count() == 0);
+        if (out && who != me_) h.held[who] = 0, h.held_known[who] = true;
+        if (out) finish_hand_record(1, who);
+        else if (full_ok_ ? stuck(full_) : (a.kind == Action::Pass && view_.last_hand_end() == HandEnd::Blocked)) finish_hand_record(2, -1);
+        else finish_hand_record(3, -1);
     }
     return "";
 }
@@ -857,12 +1311,13 @@ std::string Session::analyze_json(int dets, long long nodes, unsigned long long 
     // Every value is reported from Seat 1's side: + favors Seat 1, - favors Seat 2
     // (like chess engines reporting from White's side).
     SearchParams p;
+    p.equity = equity_;
     p.determinizations = dets;
     p.nodes_per_det = nodes;
     p.seed = seed;
     SearchStats st;
     const double sgn = me_ == 0 ? 1.0 : -1.0;
-    std::string s = "{\"ok\":true,\"perspective\":\"seat1\"";
+    std::string s = std::string("{\"ok\":true,\"perspective\":\"seat1\",\"unit\":\"") + (equity_ ? "equity" : "chips") + "\"";
     const View& v = view_;
     if (arena_) {
         // Spectator: both hands are on show; only the boneyard order is unknown.
@@ -951,6 +1406,7 @@ std::string Session::review_json(int dets, long long nodes, unsigned long long s
     // Grades the decision about to be made. Values from Seat 1's side (+ favors Seat 1);
     // per-move probabilities from the mover's side; "hand" blocks by seat.
     SearchParams p;
+    p.equity = equity_;
     p.determinizations = dets;
     p.nodes_per_det = nodes;
     p.seed = seed;
@@ -963,7 +1419,7 @@ std::string Session::review_json(int dets, long long nodes, unsigned long long s
     const View* mv = mover == me_ ? &view_ : (match_ || opp_view_ok_) ? &bot_view_ : nullptr;
     const double ms = mover == 0 ? 1.0 : -1.0;  // mover's side -> Seat 1's side
     SearchStats st;
-    std::string s = "{\"ok\":true,\"mover\":" + std::to_string(mover + 1);
+    std::string s = std::string("{\"ok\":true,\"unit\":\"") + (equity_ ? "equity" : "chips") + "\",\"mover\":" + std::to_string(mover + 1);
 
     const auto moves_json = [&](const std::vector<MoveEval>& moves, const Layout& l) {
         std::string m = "[";
@@ -1020,7 +1476,7 @@ std::string Session::review_json(int dets, long long nodes, unsigned long long s
     return s + ",\"dets\":" + std::to_string(dets) + "}";
 }
 
-std::string Session::record_text() const {
+std::string Session::legacy_record_text() const {
     if (!started_) return "";
     std::string s = "[Event \"Spectacular Bid\"]\n[Seat1 \"" + std::string(me_ == 0 ? "You" : match_ ? "Engine" : "Opponent") +
                     "\"]\n[Seat2 \"" + std::string(me_ == 1 ? "You" : match_ ? "Engine" : "Opponent") + "\"]\n[View \"" +
@@ -1041,7 +1497,7 @@ std::string Session::record_text() const {
         std::string line;
         for (const auto& m : h.moves) {
             if (!line.empty()) line += ' ';
-            line += m.code;
+            line += m.kind == Action::Bid ? "b" + std::to_string(m.bid) : m.code;  // the old format bids in chips
             if (m.points > 0) line += " +" + std::to_string(m.points);
         }
         if (!line.empty()) s += line + "\n";
@@ -1059,6 +1515,214 @@ std::string Session::record_text() const {
             s += "score " + std::to_string(e0) + "-" + std::to_string(e1) + ", won " + std::to_string(h.start_pools[1] - e1) + "-" +
                  std::to_string(h.start_pools[0] - e0) + "\n";
         }
+    }
+    return s;
+}
+
+}  // namespace sb
+
+namespace sb {
+
+// The game record in .sbg form (docs/SBG_FORMAT.md). Both Sides when every tile is known
+// (bot vs bot, or table games with both hands and every draw entered), else One Side from my seat.
+std::string Session::record_text(const std::string& date) const {
+    if (!started_) return "";
+    bool both = arena_;
+    if (!match_) {
+        both = !hands_.empty();
+        for (const HandRec& h : hands_) {
+            if (!h.opp_hand) both = false;
+            for (const HistMove& m : h.moves)
+                if (m.kind == Action::Draw && m.drawn < 0) both = false;
+        }
+    }
+    const int start = view_.rules().start_chips;
+    const auto lab = [&](int seat) -> std::string { return both ? (seat == 0 ? "P1" : "P2") : (seat == me_ ? "you" : "opp"); };
+    const auto ind = [&](int seat) { return both ? seat == 1 : seat != me_; };
+    const auto act = [&](int seat, const std::string& a) { return (ind(seat) ? "  " : "") + a; };
+    // Third-person verbs: "P1 scores", "opp scores", but "you score".
+    const auto verb = [&](int seat, const char* v) { return lab(seat) + " " + v + (!both && seat == me_ ? "" : "s"); };
+    const auto tiles = [](TileMask m) {
+        std::vector<int> v;
+        for (TileMask x = m; x; x &= x - 1) v.push_back(first_tile(x));
+        std::sort(v.begin(), v.end(), [](int a, int b) {
+            return tile_lo(a) != tile_lo(b) ? tile_lo(a) < tile_lo(b) : tile_hi(a) < tile_hi(b);
+        });
+        std::string s;
+        for (int t : v) s += (s.empty() ? "" : " ") + sbg_tile(t);
+        return s;
+    };
+    const auto pts3 = [](int p) {
+        char b[16];
+        std::snprintf(b, sizeof b, "%03d", p);
+        return std::string(b);
+    };
+    const bool over = view_.phase() == Phase::GameOver;
+    const int winner = match_ ? game_.winner() : view_.winner();
+
+    std::string s = "[Event \"Spectacular Bid\"]\n[Round \"1\"]\n[Date \"" + (date.empty() ? std::string("????.??.?? ??:??") : date) +
+                    "\"]\n[Variant \"Spectacular Bid\"]\n[Ruleset URL \"http://tiny.cc/sbid\"]\n[File Version \"1.0-preview\"]\n[Format \"" +
+                    (both ? "Both Sides" : "One Side") + "\"]\n";
+    const std::string other = match_ ? "Engine" : "Opponent";
+    if (both) {
+        const auto name = [&](int seat) { return arena_ ? std::string("Engine") : seat == me_ ? std::string("You") : other; };
+        s += "[P1 \"" + name(0) + "\"]\n[P2 \"" + name(1) + "\"]\n";
+    } else {
+        s += "[You \"You\"]\n[Opp \"" + other + "\"]\n";
+    }
+    std::string result = "*";
+    if (over) result = (both ? winner == 0 : winner == me_) ? "1-0" : "0-1";
+    s += "[TimeControl \"untimed\"]\n[MatchLength \"1\"]\n[Result \"" + result + "\"]\n";
+    // Our own tags: whose seat the record is from, how it was played, the deal seed.
+    s += "[View \"" + std::to_string(me_ + 1) + "\"]\n[Mode \"" + std::string(arena_ ? "arena" : match_ ? "match" : "table") + "\"]\n";
+    if (match_) s += "[Seed \"" + std::to_string(seed_) + "\"]\n";
+
+    for (size_t hi = 0; hi < hands_.size(); ++hi) {
+        const HandRec& h = hands_[hi];
+        s += "\n# Hand " + std::to_string(h.number) + " — " +
+             (h.jockey >= 0 ? "The Post (" + lab(h.jockey) + ")" : "Highest Double (" + lab(std::max<int>(0, h.lead_seat)) + ")") + "\n";
+        for (int seat = 0; seat < 2; ++seat) {
+            if (!both && seat != me_) continue;
+            const TileMask hm = seat == me_ ? h.my_hand : h.opp_hand;
+            if (hm) s += lab(seat) + ": " + tiles(hm) + "\n";
+        }
+
+        // Action lines.
+        int last_play = -1;
+        for (size_t i = 0; i < h.moves.size(); ++i)
+            if (h.moves[i].kind == Action::Play) last_play = static_cast<int>(i);
+        int turn = 0, owner = -1, high = 0, high_seat = -1;
+        bool open = false, first_bid = true;
+        const auto turn_cols = [&](int seat, std::string& trn, std::string& who) {
+            if (open && owner == seat) {
+                trn.clear(), who.clear();
+                return;
+            }
+            char b[16];
+            std::snprintf(b, sizeof b, "%02d", ++turn);
+            trn = b;
+            who = lab(seat);
+            owner = seat;
+        };
+        const auto emit_notes = [&](size_t at) {
+            for (const Note& n : h.notes) {
+                if (n.at != at) continue;
+                std::string trn, who;
+                switch (n.kind) {
+                    case Note::Misplay:
+                    case Note::Bogus:
+                        turn_cols(n.turn_seat, trn, who);
+                        open = true;
+                        s += sbg_line(trn, who, act(n.seat, "misplay " + sbg_pips(n.pa, n.pb) + " " + sbg_arrow(n.arrow)), "",
+                                      n.kind == Note::Bogus ? "bogus" : "") + "\n";
+                        break;
+                    case Note::Expose: {
+                        turn_cols(n.turn_seat, trn, who);
+                        open = true;
+                        const std::string t = sbg_pips(n.pa, n.pb);
+                        const std::string a = n.seat == n.turn_seat ? "expose " + t
+                                            : (!both && n.seat == me_) ? "you expose " + t
+                                                                         : "opp exposes " + t;
+                        s += sbg_line(trn, who, act(n.seat, a), "", "") + "\n";
+                        break;
+                    }
+                    case Note::Muggins:
+                    case Note::Penalty:
+                        s += sbg_line("", lab(n.seat), act(n.seat, n.kind == Note::Muggins ? "muggins" : "penalty"),
+                                      "(" + std::string(n.points >= 0 ? "+" : "") + std::to_string(n.points) + ")", "") + "\n";
+                        break;
+                    case Note::Correct:
+                        s += sbg_line("", "", "", "(" + std::string(n.points >= 0 ? "+" : "") + std::to_string(n.points) + ")", "") + "\n";
+                        break;
+                }
+            }
+        };
+        for (size_t i = 0; i <= h.moves.size(); ++i) {
+            emit_notes(i);
+            if (i == h.moves.size()) break;
+            const HistMove& m = h.moves[i];
+            const int seat = m.seat - 1;
+            if (m.kind == Action::Bid || m.kind == Action::Accept) {
+                std::string a, pts, status;
+                bool final = false;
+                int leader = -1;
+                if (m.kind == Action::Bid && m.bid == 0 && first_bid) {
+                    a = "no bid";
+                    final = true;
+                    leader = 1 - seat;  // the jockey leads for free
+                } else if (m.kind == Action::Bid) {
+                    a = "bid " + pts3(m.bid * 5);
+                    high = m.bid, high_seat = seat;
+                } else {
+                    a = "accept " + pts3(high * 5);
+                    final = true;
+                    leader = high_seat;
+                    const int cost = leader == h.jockey ? std::max(0, high - view_.rules().jockey_credit) : high;
+                    if (cost > 0) pts = "(+" + std::to_string(cost * 5) + ")";
+                }
+                if (final && leader >= 0) status = (!both && leader == me_) ? "you start" : lab(leader) + " starts";
+                first_bid = false;
+                s += sbg_line("", lab(seat), act(seat, a), pts, status) + "\n";
+                continue;
+            }
+            std::string trn, who, a, pts, status;
+            turn_cols(seat, trn, who);
+            if (m.kind == Action::Play) {
+                const std::string t = sbg_pips(m.pa, m.pb);
+                a = act(seat, ind(seat) ? t + " " + sbg_arrow(m.arrow) : t + "   " + sbg_arrow(m.arrow));
+                if (m.claimed >= 0) {
+                    pts = m.claimed < m.points ? "(+" + std::to_string(m.claimed) + ")" : sbg_points(m.claimed);
+                    status = "miscount";
+                } else if (m.points > 0) {
+                    pts = sbg_points(m.points);
+                }
+                if (status.empty() && h.end_kind == 1 && static_cast<int>(i) == last_play) status = "domino";
+                if (status.empty() && m.spinner) status = "spinner";
+            } else if (m.kind == Action::Draw) {
+                a = act(seat, m.drawn >= 0 ? "draw " + sbg_tile(m.drawn) : "draw");
+            } else {
+                a = act(seat, "pass");
+            }
+            if (h.end_kind == 2 && i + 1 == h.moves.size() && (status.empty() || status == "spinner")) status = "blocked";
+            open = m.kind == Action::Draw;
+            s += sbg_line(trn, who, a, pts, status) + "\n";
+        }
+
+        // End of the hand.
+        if (h.end_kind == 0) continue;
+        const auto holds = [&](int seat) {
+            const std::string v = lab(seat) + (!both && seat == me_ ? " hold:" : " holds:");
+            const std::string t = tiles(h.held[seat]);
+            return v + (t.empty() ? "" : " " + t) + "  (" + std::to_string(pip_total(h.held[seat])) + " pips)\n";
+        };
+        if (h.end_kind == 1) {
+            const int w = h.end_seat, l = 1 - w;
+            if (h.held_known[l]) {
+                s += holds(l);
+                s += verb(w, "score") + " (+" + std::to_string(round5_chips(pip_total(h.held[l])) * 5) + ")\n";
+            }
+        } else if (h.end_kind == 2) {
+            for (int seat = 0; seat < 2; ++seat)
+                if (h.held_known[seat]) s += holds(seat);
+            if (h.held_known[0] && h.held_known[1]) {
+                const int a = pip_total(h.held[0]), b = pip_total(h.held[1]);
+                if (a == b) {
+                    s += (both ? std::string("P1 and P2") : std::string("you and opp")) + " tie for fewest pips. No score\n";
+                } else {
+                    const int w = a < b ? 0 : 1, l = 1 - w;
+                    s += verb(w, "score") + " pips held by " + lab(l) + " (+" + std::to_string(round5_chips(pip_total(h.held[l])) * 5) +
+                         ")\n";
+                }
+            }
+        }
+        const bool last = hi + 1 == hands_.size();
+        const int e0 = last ? view_.pool(0) : hands_[hi + 1].start_pools[0];
+        const int e1 = last ? view_.pool(1) : hands_[hi + 1].start_pools[1];
+        const int sc[2] = {(start - e1) * 5, (start - e0) * 5};  // points won = chips taken from the other pool
+        const int f = both ? 0 : me_;
+        s += "score: " + lab(f) + " " + pts3(sc[f]) + ", " + lab(1 - f) + " " + pts3(sc[1 - f]);
+        if (last && over) s += " (game over, " + (!both && winner == me_ ? std::string("you win") : lab(winner) + " wins") + ")";
+        s += "\n";
     }
     return s;
 }

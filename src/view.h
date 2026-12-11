@@ -43,6 +43,10 @@ public:
     // External sync (chip counts, hand end detected by a referee).
     void set_pools(int p0, int p1);
     void set_jockey(int j) { jockey_ = j; }
+    // Load a bare position with no history (external protocols that send only the
+    // board): my hand, the layout, the opponent's tile count, and who is to play.
+    // Nothing is inferred about the opponent's tiles.
+    void set_position(TileMask my_hand, const Layout& layout, int opp_count, int to_move);
     void end_hand(HandEnd e, int jockey);
 
     // Sample a full game state consistent with this view. `ok` reports whether

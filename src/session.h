@@ -17,12 +17,30 @@
 //   pools <a> <b>                      sync chip pools
 //   undo                               take back the last command
 //   state                              current state
+//   id                                 which bot this is: name ("Flightline N-", "N" or "N+", by the
+//                                      loaded networks and the equity setting), version, models
+//   equity [on|off]                    engine setting: play and analyze by game equity (win %
+//                                      points, from the match equity table) instead of chips.
+//                                      Off by default; stays on through new games. analyze and
+//                                      review say which in "unit" ("chips" or "equity")
 //   analyze [dets] [nodes] [seed]      engine analysis of the current position
 //   review [dets] [nodes] [seed]       grade the decision at the current position: the
 //                                      mover's view, and (games dealt by the app) the
 //                                      full view with both hands known
 //   peek                               (games dealt by the app) both hands and the boneyard
-//   record                             game record (.sbg text)
+//   record [legacy] [<date> <time>]    game record (.sbg text, docs/SBG_FORMAT.md; legacy: the old
+//                                      one-line-per-hand form). Date as yyyy.MM.dd HH:mm.
+//   import\n<text>                     convert a .sbg record to a command log (no state change)
+//
+// Live-play irregularities (table games; bare minimum, see docs/SBG_FORMAT.md):
+//   misplay <tile> <L|R|U|D|C>         the player to act put a tile down illegally and took it back
+//   expose <seat> <tile>               a seat showed a tile by accident
+//   adjust <kind> <seat> <points>      off-board points. kind: miscount (seat = last mover, points =
+//                                      the claim; the difference from the true count moves),
+//                                      correct (an overcount taken back, points negative),
+//                                      muggins, penalty (points to that seat)
+//   bogus <tile> <L|R|U|D|C>           an illegal play left on the table: the hand stops here
+//   jockey <0|1|2>                     set who is jockey for the next hand (0 = nobody)
 //   log                                the command log (for replaying elsewhere)
 //
 // Play against the engine (the session is the referee and deals the tiles):
@@ -39,6 +57,14 @@
 #include "search.h"
 
 namespace sb {
+
+// The bot's public name and version. One code base, three bots, told apart by what is loaded
+// and how it plays:
+//   Flightline N-   no trained networks (classic evaluation, calibrated bidding)
+//   Flightline N    the trained networks (NNUE evaluation, learned bidding, info-set network), by chips
+//   Flightline N+   the trained networks, by game equity
+constexpr const char* kEngineVersion = "1.0";
+std::string engine_name(bool equity);  // "Flightline N+", from the loaded models and the equity setting
 
 std::string tile_code(int t);  // "64"
 int parse_tile(const std::string& s);  // "64", "6-4", "46"; -1 if invalid
@@ -99,6 +125,24 @@ private:
         std::string code;
         int points;
         std::string key;  // engine-list form of the same move (equal arms merged, default spinner side)
+        // For the .sbg writer.
+        int8_t kind = -1;     // Action::Kind
+        int8_t pa = -1, pb = -1;  // play: pips as written in the record (layout order)
+        int8_t arrow = -1;    // play: 0-3 L R U D, 4 lead double, 5 lead non-double
+        bool spinner = false; // first double of the hand
+        int8_t drawn = -1;    // draw: the tile, if shown
+        int16_t bid = 0;
+        int claimed = -1;     // miscount: points claimed instead of `points`
+    };
+    // Irregularities, placed before move `at` of the hand.
+    struct Note {
+        enum Kind : int8_t { Misplay, Expose, Muggins, Penalty, Correct, Bogus };
+        size_t at;
+        Kind kind;
+        int8_t seat;       // who did it (expose, misplay, bogus) or who got the points
+        int8_t turn_seat;  // the player to act at the time
+        int8_t pa = -1, pb = -1, arrow = -1;
+        int points = 0;
     };
     struct HandRec {
         int number = 0;
@@ -109,6 +153,15 @@ private:
         TileMask revealed = 0;
         int start_pools[2] = {0, 0};  // chips in each pool when the hand was dealt
         TileMask opp_hand = 0;        // the opponent's starting tiles, when known (table games)
+        std::vector<Note> notes;
+        int8_t lead_seat = -1;        // forced leader (no bidding), else -1
+        int8_t jockey = -1;           // jockey at the start (bidding hand), else -1
+        // How the hand ended: 0 still going, 1 domino (end_seat), 2 blocked, 3 game over mid-hand,
+        // 4 stopped (bogus play).
+        int8_t end_kind = 0;
+        int8_t end_seat = -1;
+        TileMask held[2] = {0, 0};    // tiles left at the end
+        bool held_known[2] = {false, false};
     };
 
     std::string exec(const std::vector<std::string>& args);  // "" on success, else error
@@ -118,7 +171,10 @@ private:
     std::string analyze_json(int dets, long long nodes, unsigned long long seed) const;
     std::string review_json(int dets, long long nodes, unsigned long long seed) const;
     std::string peek_json() const;
-    std::string record_text() const;
+    std::string record_text(const std::string& date = "") const;
+    std::string legacy_record_text() const;
+    void finish_hand_record(int8_t end_kind, int end_seat);
+    void transfer(int seat, int points);
     std::string begin_match_hand();
     std::string exec_match_start(const std::vector<std::string>& args);
     std::string exec_rest(const std::vector<std::string>& args);
@@ -131,6 +187,7 @@ private:
     std::vector<std::string> log_;
     std::vector<HandRec> hands_;
     bool settled_ = false;
+    bool equity_ = false;  // every search scores lines by game equity (SearchParams::equity)
 
     // Play-against-engine mode.
     bool match_ = false;

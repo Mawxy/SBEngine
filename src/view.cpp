@@ -73,6 +73,25 @@ void View::start_hand(TileMask my_hand, int leader) {
     }
 }
 
+void View::set_position(TileMask my_hand, const Layout& layout, int opp_count, int to_move) {
+    phase_ = Phase::Play;
+    to_move_ = to_move;
+    winner_ = -1;
+    my_hand_ = my_hand;
+    layout_ = layout;
+    bid_ = 0;
+    high_bidder_ = -1;
+    forced_lead_ = -1;
+    opp_forced_ = false;
+    passes_ = 0;
+    last_end_ = HandEnd::None;
+    groups_.clear();
+    const int unk = tile_count(unknown());
+    opp_count = std::max(1, std::min(opp_count, unk));
+    bone_count_ = unk - opp_count;
+    add_group(opp_count, 0);
+}
+
 int View::opp_count() const {
     int n = 0;
     for (const auto& g : groups_) n += g.count;

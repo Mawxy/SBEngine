@@ -7,7 +7,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_library(sbcore src/layout.cpp src/game.cpp src/view.cpp src/search.cpp src/session.cpp src/nnue.cpp src/nnue_weights.cpp src/mlp.cpp src/models.cpp src/met.cpp src/met_table.cpp)
+add_library(sbcore src/layout.cpp src/game.cpp src/view.cpp src/search.cpp src/session.cpp src/sbg.cpp src/nnue.cpp src/nnue_weights.cpp src/mlp.cpp src/models.cpp src/met.cpp src/met_table.cpp)
 target_include_directories(sbcore PUBLIC src)
 
 add_executable(test_rules tests/test_rules.cpp)

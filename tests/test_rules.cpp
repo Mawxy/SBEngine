@@ -471,7 +471,8 @@ static void test_met_edge() {
             CHECK(std::fabs(met_edge(a, b, 0) + met_edge(b, a, 1)) < 1e-12);
             CHECK(std::fabs(met_edge(a, b, 2) + met_edge(b, a, 2)) < 1e-12);
             CHECK(std::fabs(met_edge_frac(a, b, 0) - met_edge(a, b, 0)) < 1e-9);
-            CHECK(met_edge(a, b, 2) > -0.5 && met_edge(a, b, 2) < 0.5);
+            // (A table built from real hands has decided cells, e.g. 30 chips against 1: exactly 0 or 1.)
+            CHECK(met_edge(a, b, 2) >= -0.5 && met_edge(a, b, 2) <= 0.5);
         }
     CHECK(met_edge(0, 5, 2) == -0.5);
     CHECK(met_edge(5, 0, 2) == 0.5);
@@ -735,7 +736,11 @@ static void test_notation() {
     CHECK(has(s.command("move 10@U"), "\"ok\":false"));    // long sides fill first
     CHECK(has(s.command("move 10s"), "\"ok\":true"));      // shorthand for 10@S: the spinner's next side, L
     CHECK(has(s.command("state"), "\"dirs\":[\"R\",\"L\"]"));
-    CHECK(has(s.command("record"), "46 +10 41@L 11@L 10@L"));
+    CHECK(has(s.command("record legacy"), "46 +10 41@L 11@L 10@L"));
+    const std::string rec = s.command("record");
+    for (const char* x : {"01 opp   [4-6] \u2194           +10", "02 you [1-4]   \u2190", "03 opp   [1-1] \u2190                 spinner",
+                          "04 you [0-1]   \u2190"})
+        CHECK(has(rec, x));
     // The older pip form still reads.
     Session o;
     o.command("new 1");
@@ -744,7 +749,7 @@ static void test_notation() {
     o.command("move 41@4");
     o.command("move 11@1");
     CHECK(has(o.command("move 10@s"), "\"ok\":true"));
-    CHECK(has(o.command("record"), "64 +10 41@R 11@R 10@R"));
+    CHECK(has(o.command("record legacy"), "64 +10 41@R 11@R 10@R"));
 }
 
 // Expectimax reference: a forced draw is a random pick from what remains.
@@ -839,7 +844,8 @@ static void test_table_both_hands() {
     const std::string st = s.command("state");
     CHECK(has(st, "\"boneyardTiles\""));
     CHECK(has(s.command("review 4 1000"), "\"full\":{"));
-    CHECK(has(s.command("record"), "h2: 20 22 50 53 54 55 61"));
+    CHECK(has(s.command("record legacy"), "h2: 20 22 50 53 54 55 61"));
+    CHECK(has(s.command("record"), "P2: [0-2] [0-5] [1-6] [2-2] [3-5] [4-5] [5-5]"));
     CHECK(has(s.command("move d"), "can still play"));           // with both hands known, an impossible draw is caught
     // Two ends showing the same number: playing on the second one keeps both games in step.
     Session e;
@@ -849,7 +855,451 @@ static void test_table_both_hands() {
     CHECK(has(e.command("move 43l"), "\"ok\":true"));
 }
 
+// ---------------------------------------------------------------- .sbg records
+
+// Strings of a JSON array field such as "log":[...] (enough for Session replies).
+static std::vector<std::string> json_strings(const std::string& js, const std::string& field) {
+    std::vector<std::string> out;
+    size_t i = js.find("\"" + field + "\":[");
+    if (i == std::string::npos) return out;
+    i += field.size() + 4;
+    while (i < js.size() && js[i] != ']') {
+        if (js[i] != '"') { ++i; continue; }
+        std::string s;
+        for (++i; i < js.size() && js[i] != '"'; ++i) {
+            if (js[i] == '\\' && i + 1 < js.size()) {
+                ++i;
+                s += js[i] == 'n' ? '\n' : js[i];
+            } else {
+                s += js[i];
+            }
+        }
+        out.push_back(s);
+        ++i;
+    }
+    return out;
+}
+
+static std::string json_text(const std::string& js) {
+    // The "text" field of a record reply.
+    std::string wrapped = js;
+    const size_t i = wrapped.find("\"text\":");
+    if (i == std::string::npos) return "";
+    wrapped = "{\"t\":[" + wrapped.substr(i + 7);
+    const auto v = json_strings(wrapped, "t");
+    return v.empty() ? "" : v[0];
+}
+
+static std::string drop_tags(const std::string& rec, std::initializer_list<const char*> keys) {
+    std::string out;
+    size_t a = 0;
+    while (a < rec.size()) {
+        size_t b = rec.find('\n', a);
+        if (b == std::string::npos) b = rec.size();
+        const std::string line = rec.substr(a, b - a);
+        bool drop = false;
+        for (const char* k : keys) drop |= line.rfind(std::string("[") + k + " ", 0) == 0;
+        if (!drop) out += line + "\n";
+        a = b + 1;
+    }
+    return out;
+}
+
+// Replay an imported log; returns the final reply ("" if a required command failed).
+static std::string replay_log(Session& s, const std::vector<std::string>& log) {
+    std::string r;
+    for (const std::string& c : log) {
+        r = s.command(c);
+        if (has(r, "\"ok\":false") && c.rfind("reveal", 0) != 0 && c.rfind("blocked", 0) != 0 && c.rfind("pools", 0) != 0) {
+            std::printf("  replay failed at %s: %s\n", c.c_str(), r.c_str());
+            return "";
+        }
+    }
+    return r;
+}
+
+static void test_sbg_round_trip() {
+    // Bot vs bot games: record, read back (from the seed, and as a table game with both hands), replay, record again.
+    for (int seed = 1; seed <= 6; ++seed) {
+        Session s;
+        std::string st = s.command("arena " + std::to_string(seed));
+        for (int n = 0; n < 600 && !has(st, "\"phase\":\"gameover\""); ++n) {
+            if (has(st, "\"phase\":\"handover\"")) { st = s.command("next"); continue; }
+            const std::string b = s.command("botchoice 2 300 1");
+            const size_t i = b.find("\"move\":\"");
+            st = s.command("move " + b.substr(i + 8, b.find('"', i + 8) - i - 8));
+        }
+        CHECK(has(st, "\"phase\":\"gameover\""));
+        const std::string rec = json_text(s.command("record"));
+        CHECK(has(rec, "[Format \"Both Sides\"]"));
+        CHECK(has(rec, "(game over, P"));
+        for (int exact = 1; exact >= 0; --exact) {
+            const std::string text = exact ? rec : drop_tags(rec, {"Mode", "Seed"});
+            const std::string imp = s.command("import\n" + text);
+            CHECK(has(imp, "\"ok\":true"));
+            CHECK(has(imp, exact ? "\"exact\":true" : "\"exact\":false"));
+            Session r;
+            CHECK(!replay_log(r, json_strings(imp, "log")).empty());
+            CHECK(drop_tags(json_text(r.command("record")), {"Mode", "Seed", "P1", "P2"}) == drop_tags(rec, {"Mode", "Seed", "P1", "P2"}));
+        }
+    }
+}
+
+// A table game with each irregularity (positions from a real game).
+static const char* kIrregular = R"([Event "Irregularities"]
+[Format "Both Sides"]
+[P1 "A"]
+[P2 "B"]
+
+# Hand 1 — Highest Double (P1)
+P1: [0-0] [1-2] [1-4] [1-5] [2-2] [3-3] [4-6]
+P2: [0-2] [0-4] [2-3] [2-5] [2-6] [3-4] [3-5]
+01 P1  [3-3]   ↕                 spinner    0:04
+02 P2    [4-3] ←           +15   miscount   0:09
+                           (-5)
+   P1  penalty             (+5)
+03 P1  [1-4]   ←
+04 P2    misplay [6|2] →
+         [3-2] →
+05 P1  [2-2]   ►           (+0)  miscount
+   P2    muggins           (+5)
+06 P2    [35]  ▲           +10
+07 P1  expose [0-0]
+       [2-1]   →
+08 P2  opp exposes [4-6]
+         [5-2] ↑
+09 P1  [5-1]   ←
+10 P2    [2-0] ↑
+11 P1  [0-0]   ↑
+12 P2    [0-4] ↑           +10
+13 P1  [4-6]   ↑                 domino
+P2 holds: [2-6]  (8 pips)
+P1 scores (+10)
+score: P1 015, P2 035
+
+# Hand 2 — The Post (P1)
+P1: [0-1] [0-3] [1-1] [2-2] [2-3] [2-4] [4-4]
+P2: [0-2] [1-2] [2-5] [2-6] [3-3] [3-4] [6-6]
+   P2    bid 010
+   P1  bid 015
+   P2    accept 015              P1 starts
+01 P1  [2-2]   ↕                 spinner
+02 P2    [6-2] ←           +10
+03 P1  misplay [0-1] →           bogus
+04 P2    [6-6] ←
+score: P1 020, P2 050
+)";
+
+static void test_sbg_irregularities() {
+    Session s;
+    const std::string imp = s.command(std::string("import\n") + kIrregular);
+    CHECK(has(imp, "\"ok\":true"));
+    const auto log = json_strings(imp, "log");
+    const auto count = [&](const std::string& c) { return std::count(log.begin(), log.end(), c); };
+    CHECK_EQ(count("adjust miscount 2 15"), 1);
+    CHECK_EQ(count("adjust correct 2 -5"), 1);
+    CHECK_EQ(count("adjust penalty 1 5"), 1);
+    CHECK_EQ(count("adjust miscount 1 0"), 1);
+    CHECK_EQ(count("adjust muggins 2 5"), 1);
+    CHECK_EQ(count("misplay 62 R"), 1);
+    CHECK_EQ(count("expose 1 00"), 1);
+    CHECK_EQ(count("expose 1 46"), 1);  // P1 showed a tile on P2's turn
+    CHECK_EQ(count("move 35@U"), 1);    // [35] and ▲ read as [3-5] ↑
+    CHECK_EQ(count("bogus 01 R"), 1);
+    CHECK_EQ(count("move 66@L"), 0);    // after the bogus play the hand is not replayed
+    // Hand 1 without the score line's sync: P1 +10 +10 (lead, domino) +5 penalty, P2 +10 +10 +10 +5 muggins
+    // and +5 claimed over 10, taken back.
+    Session r;
+    std::vector<std::string> first;
+    for (const auto& c : log) {
+        if (c.rfind("pools", 0) == 0) break;
+        first.push_back(c);
+    }
+    CHECK(has(replay_log(r, first), "\"pools\":[23,27]"));
+    Session full;
+    CHECK(has(replay_log(full, log), "\"pools\":[20,26]"));  // the bogus hand ends at its score line
+    const std::string rec = json_text(full.command("record"));
+    for (const char* x : {"+15   miscount", "(-5)", "   P1  penalty             (+5)", "04 P2    misplay [6-2] →",
+                          "(+0)  miscount", "   P2    muggins           (+5)", "07 P1  expose [0-0]", "08 P2  opp exposes [4-6]",
+                          "03 P1  misplay [0-1] →           bogus", "score: P1 020, P2 050"})
+        CHECK(has(rec, x));
+}
+
+static void test_sbg_one_side_draws() {
+    // One Side + Draws: the opponent's deal is rebuilt from their plays, what they held and what they drew.
+    const char* rec = R"([Format "One Side + Draws"]
+[You "Me"]
+[Opp "Them"]
+
+# Hand 1 — Highest Double (you)
+you: [0-0] [0-3] [0-5] [1-1] [2-3] [3-5] [6-6]
+01 you [6-6]   ↕                 spinner
+02 opp   [4-6] ←
+03 you draw [0-2]
+       draw [5-6]
+       [6-5]   →
+04 opp   [5-4] →
+05 you draw [3-4]
+       [3-4]   ←
+06 opp   [4-4] →
+07 you [0-3]   ←
+08 opp   [6-0] ←
+09 you draw [1-2]
+       draw [2-6]
+       [2-6]   ←           +10
+10 opp   [4-2] ←
+11 you draw [2-5]
+       draw [5-5]
+       draw [0-4]
+       [0-4]   ←
+12 opp   [4-1] →
+13 you [5-0]   ←
+14 opp   draw
+         [1-0] →           +05
+15 you [5-5]   ←           +10
+16 opp   draw
+         [6-3] ↑
+17 you [3-5]   ↑           +15
+18 opp   draw
+         [1-5] ←
+19 you [1-1]   ←
+20 opp   draw
+         draw
+         [6-1] ←
+21 you [5-2]   ↑
+22 opp   [2-2] ↑           +10
+23 you [0-0]   →           +10
+24 opp   draw
+         pass
+25 you [0-2]   →
+26 opp   pass
+27 you [2-1]   ↑
+28 opp   [1-3] ↑
+29 you [3-2]   ↑           +10   domino
+opp holds: [3-3]  (6 pips)
+you score (+5)
+opp draws: [0-1] [3-6] [1-5] [3-3] [1-6] [1-3]
+score: you 060, opp 015
+)";
+    Session s;
+    const std::string imp = s.command(std::string("import\n") + rec);
+    CHECK(has(imp, "\"ok\":true"));
+    const auto log = json_strings(imp, "log");
+    CHECK(std::count(log.begin(), log.end(), "move d10") == 1);  // the opponent's first draw, [0-1]
+    Session r;
+    CHECK(has(replay_log(r, log), "\"pools\":[27,18]"));
+    const std::string out = json_text(r.command("record"));
+    CHECK(has(out, "[Format \"Both Sides\"]"));  // every tile is known now
+    CHECK(has(out, "P2: [0-6] [1-4] [2-2] [2-4] [4-4] [4-5] [4-6]"));
+    CHECK(has(out, "14 P2    draw [0-1]"));
+}
+
+static void test_bid_units() {
+    // Typed bids are in points (b15 = 3 chips); a trailing c means chips (b3c = b15).
+    Session s;
+    std::string st = s.command("arena 5");
+    for (int n = 0; n < 400 && !(has(st, "\"phase\":\"bidding\"") && has(st, "\"by\":0")); ++n) {
+        if (has(st, "\"phase\":\"handover\"")) { st = s.command("next"); continue; }
+        const std::string b = s.command("botchoice 2 200 1");
+        const size_t i = b.find("\"move\":\"");
+        st = s.command("move " + b.substr(i + 8, b.find('"', i + 8) - i - 8));
+    }
+    CHECK(has(st, "\"phase\":\"bidding\""));
+    CHECK(has(s.command("move b7"), "\"ok\":false"));
+    CHECK(has(s.command("move b2c"), "\"current\":2"));
+    CHECK(has(s.command("move b15"), "\"current\":3"));
+    CHECK(has(s.command("record"), "bid 010"));
+    CHECK(has(s.command("record legacy"), "b2 b3"));  // the old format bids in chips
+}
+
+static void test_sbg_starts_on_bidding_hand() {
+    // A transcript can start in the middle of a game on a bidding hand (BotArena sends only the
+    // current hand). The import has to say who is jockey before the hand, or the hand can't start.
+    const char* lead = R"([Format "One Side"]
+[You "Me"]
+[Opp "Them"]
+
+# Game 1, Hand 2 — The Post (you)
+score: you 025, opp 015
+you: [4-3] [4-0] [3-0] [2-2] [2-0] [5-3] [4-2]
+   opp   no bid                  you start
+01 you [0-3]   ↔
+02 opp   [3-3] →                 spinner
+)";
+    {
+        Session s;
+        const std::string imp = s.command(std::string("import\n") + lead);
+        CHECK(has(imp, "\"ok\":true"));
+        const auto log = json_strings(imp, "log");
+        CHECK(std::count(log.begin(), log.end(), "jockey 1") == 1);
+        Session r;
+        const std::string st = replay_log(r, log);
+        CHECK(has(st, "\"ok\":true"));
+        CHECK(has(st, "\"phase\":\"play\""));
+        CHECK(has(st, "\"pools\":[27,25]"));
+        CHECK(has(r.command("analyze 2 200 1"), "\"kind\":\"moves\""));  // my turn, with the hand's history
+    }
+    // The other side holds the post: I open the bidding.
+    const char* open = R"([Format "One Side"]
+[You "Me"]
+[Opp "Them"]
+
+# Game 1, Hand 3 — The Post (opp)
+score: you 040, opp 055
+you: [6-5] [4-2] [3-1] [1-0] [6-3] [0-0] [3-2]
+)";
+    {
+        Session s;
+        const auto log = json_strings(s.command(std::string("import\n") + open), "log");
+        CHECK(std::count(log.begin(), log.end(), "jockey 2") == 1);
+        Session r;
+        const std::string st = replay_log(r, log);
+        CHECK(has(st, "\"phase\":\"bidding\""));
+        CHECK(has(r.command("analyze 2 200 1"), "\"suggestion\""));
+    }
+}
+
+static void test_session_equity() {
+    // equity on|off is an engine setting: every search the session runs uses it, it is not part
+    // of the game log, and a new game keeps it.
+    Session s;
+    CHECK(has(s.command("equity"), "\"equity\":false"));
+    CHECK(has(s.command("equity sometimes"), "\"ok\":false"));
+    // No networks are loaded in the tests: this is Flightline N-.
+    CHECK(has(s.command("id"), "\"name\":\"Flightline N-\",\"version\":\"1.0\",\"full\":\"Flightline N- v1.0\""));
+    CHECK(engine_name(false) == "Flightline N-" && engine_name(true) == "Flightline N- (equity)");
+    CHECK(has(s.command("arena 7"), "\"ok\":true"));
+    CHECK(has(s.command("analyze 2 200 1"), "\"unit\":\"chips\""));
+    CHECK(has(s.command("equity on"), "\"equity\":true"));
+    CHECK(has(s.command("analyze 2 200 1"), "\"unit\":\"equity\""));
+    CHECK(has(s.command("review 2 200 1"), "\"unit\":\"equity\""));
+    std::string st = s.command("state");
+    for (int n = 0; n < 60 && !has(st, "\"phase\":\"handover\"") && !has(st, "\"phase\":\"gameover\""); ++n) {
+        const std::string b = s.command("botchoice 2 200 1");
+        CHECK(has(b, "\"ok\":true"));
+        const size_t i = b.find("\"move\":\"");
+        st = s.command("move " + b.substr(i + 8, b.find('"', i + 8) - i - 8));
+        CHECK(has(st, "\"ok\":true"));
+    }
+    CHECK(json_strings(s.command("log"), "log").size() > 1);
+    for (const std::string& l : json_strings(s.command("log"), "log")) CHECK(l.rfind("equity", 0) != 0);
+    CHECK(has(s.command("arena 8"), "\"ok\":true"));
+    CHECK(has(s.command("equity"), "\"equity\":true"));
+    CHECK(has(s.command("equity off"), "\"equity\":false"));
+    CHECK(has(s.command("analyze 2 200 1"), "\"unit\":\"chips\""));
+}
+
+// The opener starts at the lowest bid (or, with open_on_parity, on the walk-away's parity) and both
+// sides raise by 1. By chips nobody ever bids past its walk-away, and the opener never pays more
+// than the old jump to the walk-away did.
+static void test_bid_steps(bool equity, bool parity) {
+    std::mt19937_64 rng(4242);
+    SearchParams p;
+    p.equity = equity;
+    p.open_on_parity = parity;
+    p.determinizations = 8;
+    p.nodes_per_det = 2000;
+    int stepped = 0, short_stops = 0;
+    for (int k = 0; k < 30; ++k) {
+        std::array<int8_t, kNumTiles> order;
+        for (int i = 0; i < kNumTiles; ++i) order[i] = static_cast<int8_t>(i);
+        portable_shuffle(order.data(), kNumTiles, rng);
+        const int pools[2] = {k % 3 == 0 ? 9 : 30, k % 3 == 1 ? 12 : 30};
+        Game g;
+        g.set_pools(pools[0], pools[1]);
+        g.set_jockey(0);
+        g.deal(order);
+        View v[2] = {View(0), View(1)};
+        for (int q = 0; q < 2; ++q) {
+            v[q].new_game();
+            v[q].set_jockey(0);
+            v[q].set_pools(pools[0], pools[1]);
+            v[q].start_hand(g.hand(q), -1);
+        }
+        const int walk[2] = {analyze_bid(v[0], p).walk_away, analyze_bid(v[1], p).walk_away};
+        const BidEval open = analyze_bid(v[1], p);  // seat 1 opens
+        CHECK(open.suggestion.kind == Action::Bid);
+        CHECK_EQ(open.suggestion.bid, walk[1] <= 0 ? 0 : parity ? 2 - walk[1] % 2 : 1);
+        CHECK(open.suggestion.bid <= walk[1]);
+        int high[2] = {0, 0};
+        for (int n = 0; n < 80 && g.phase() == Phase::Bidding; ++n) {
+            const int w = g.to_move();
+            const Action a = choose_action(v[w], p);
+            if (a.kind == Action::Bid) {
+                // (Equity judges each raise with its price searched, so a bid can pass the quick
+                // walk-away estimate made before the auction. It may still never cost a whole pool.)
+                if (!equity) CHECK(a.bid <= walk[w]);
+                CHECK(v[w].bid_cost(w, a.bid) == 0 || v[w].bid_cost(w, a.bid) < g.pool(w));
+                high[w] = a.bid;
+            }
+            g.apply(a);
+            for (int q = 0; q < 2; ++q) v[q].observe(w, a);
+        }
+        CHECK(g.phase() != Phase::Bidding);
+        // Old rule: the opener bid walk[1] at once and paid it whenever the jockey would not top it.
+        // Opening at 1 with an even walk-away, the opener's last bid is one short of it, so a jockey
+        // with the same walk-away tops that bid and keeps the post.
+        const bool one_short = !parity && walk[1] % 2 == 0 && walk[0] == walk[1];
+        if (!equity && walk[1] > 0 && walk[0] <= walk[1] && one_short) {
+            CHECK(g.to_move() == 0);       // the jockey leads
+            CHECK(high[1] == walk[1] - 1 && high[0] == walk[1]);
+            ++short_stops;
+        }
+        if (!equity && walk[1] > 0 && walk[0] <= walk[1] && !one_short) {
+            CHECK(g.to_move() == 1);       // the opener still gets the post
+            CHECK(high[1] <= walk[1]);     // and never pays more than the jump did
+            stepped += high[1] < walk[1];
+        }
+    }
+    CHECK(stepped >= 0);
+    if (parity) CHECK_EQ(short_stops, 0);
+}
+
+// Late in the game a price can be most of a pool, so every price has to be judged at the pools as
+// they are after paying it. At 1 chip against 3 the jockey can top an opening bid of 2 for free and
+// the opener cannot afford 4: accepting instead hands the lead to an opponent on 1 chip, and a
+// scoring lead tile ends the game. (The engine used to accept two times in three: it priced "they
+// pay 2 and lead" by replaying a line it had searched with the opponent still on 3 chips.)
+static void test_bid_low_chips() {
+    std::mt19937_64 rng(777);
+    SearchParams p;
+    p.equity = true;
+    p.determinizations = 16;
+    p.nodes_per_det = 5000;
+    const int n = 30;
+    int raises = 0;
+    for (int k = 0; k < n; ++k) {
+        std::array<int8_t, kNumTiles> order;
+        for (int i = 0; i < kNumTiles; ++i) order[i] = static_cast<int8_t>(i);
+        portable_shuffle(order.data(), kNumTiles, rng);
+        Game g;
+        g.set_pools(1, 3);
+        g.set_jockey(0);
+        g.deal(order);
+        View v(0);
+        v.new_game();
+        v.set_jockey(0);
+        v.set_pools(1, 3);
+        v.start_hand(g.hand(0), -1);
+        v.observe(1, Action::make_bid(2));
+        const BidEval be = analyze_bid(v, p);
+        raises += be.suggestion.kind == Action::Bid && be.suggestion.bid == 3;
+    }
+    CHECK(raises >= n - 2);
+}
+
 int main() {
+    test_bid_low_chips();
+    test_sbg_starts_on_bidding_hand();
+    test_session_equity();
+    test_bid_steps(false, false);
+    test_bid_steps(true, false);
+    test_bid_steps(false, true);
+    test_bid_steps(true, true);
+    test_bid_units();
+    test_sbg_round_trip();
+    test_sbg_irregularities();
+    test_sbg_one_side_draws();
     test_table_both_hands();
     test_chance_draws();
     test_notation();
