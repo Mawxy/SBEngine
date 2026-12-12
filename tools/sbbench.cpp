@@ -22,6 +22,7 @@
 //
 //   --solve-first N, --solve-tiles T   SearchParams::solve_first and solve_first_tiles
 //   --no-bid-reuse                     SearchParams::reuse_bid_search = false
+//   --chance 0|1                       SearchParams::play_chance_draws (draws random in play decisions)
 
 #include <chrono>
 #include <cstdio>
@@ -205,6 +206,7 @@ int main(int argc, char** argv) {
     int solve_tiles = -1;
     int games = 2;
     bool bid_reuse = true;
+    int chance = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
@@ -218,6 +220,7 @@ int main(int argc, char** argv) {
         else if (a == "--list") list = true;
         else if (a == "--games") games = std::atoi(next());
         else if (a == "--no-bid-reuse") bid_reuse = false;
+        else if (a == "--chance") chance = std::atoi(next());
         else if (a == "--solve-first") solve_first = std::atoll(next());
         else if (a == "--solve-tiles") solve_tiles = std::atoi(next());
         else {
@@ -236,6 +239,7 @@ int main(int argc, char** argv) {
             p.solve_first = solve_first;        // SBBENCH-NEW
             p.solve_first_tiles = solve_tiles;  // SBBENCH-NEW
             p.reuse_bid_search = bid_reuse;     // SBBENCH-NEW
+            if (chance >= 0) p.play_chance_draws = chance != 0;  // SBBENCH-NEW
             std::mt19937_64 deal(seed * 31 + 7), dec(seed * 131 + 3);
             tools::Table t;
             Fp fp;

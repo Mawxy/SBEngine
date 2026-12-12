@@ -78,13 +78,6 @@ struct SearchParams {
     const Mlp* info_model = models().info;  // blended into root move values
     float info_weight = models().info_weight;
     EvalParams eval;
-    // Draws as chance events: a draw is a random pick from the tiles left in the boneyard,
-    // so the search averages over them instead of following one sampled order (which lets
-    // it plan around tiles nobody can know are coming). Each chance draw costs one ply.
-    // Up to chance_max tiles are tried per draw (all of them when fewer remain).
-    // Tiles tried at the first chance draw on a line, then fewer at each later one
-    // (chance_max, then 3, then 2); past that a draw just takes the sampled next tile.
-    // The determinizations average over those later draws instead.
     // Solve first. Most positions past the first few plays of a hand can be searched to the end of
     // the hand, and going straight there costs about a third of the nodes that working up through
     // every depth does. So before the usual search each sampled deal gets one attempt at the full
@@ -95,7 +88,18 @@ struct SearchParams {
     // tried, node for node, so a deal that is not solved gets exactly the values it got before.
     int64_t solve_first = -1;
     int solve_first_tiles = -1;  // -1: the default (search_defaults())
+    // Draws as chance events: a draw is a random pick from the tiles left in the boneyard,
+    // so the search averages over them instead of following one sampled order (which lets
+    // it plan around tiles nobody can know are coming). Each chance draw costs one ply.
+    // Up to chance_max tiles are tried per draw (all of them when fewer remain).
+    // Tiles tried at the first chance draw on a line, then fewer at each later one
+    // (chance_max, then 3, then 2); past that a draw just takes the sampled next tile.
+    // The determinizations average over those later draws instead.
     bool chance_draws = false;
+    // The same for a player's own play decisions only (analyze_moves, and choose_action when it
+    // is a play): bids are searched as before, on each sample's draw order. Off by default; see
+    // the README for the test (sbsweep --param chance_draws).
+    bool play_chance_draws = false;
     int chance_max = 6;
     bool chance_taper = true;  // false: chance_max tiles at every chance draw (exact expectimax when it covers them all)
     uint64_t seed = 1;

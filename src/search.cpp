@@ -745,8 +745,10 @@ std::mt19937_64 det_rng(const SearchParams& p, int d) { return std::mt19937_64(m
 
 }  // namespace
 
-std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p, SearchStats* stats) {
+std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p_in, SearchStats* stats) {
     if (v.phase() != Phase::Play || v.to_move() != v.me()) fail("analyze_moves: not my move");
+    SearchParams p = p_in;
+    if (p.play_chance_draws) p.chance_draws = true;
     const std::vector<Action> root = v.legal_actions();
     const size_t n = root.size();
     const int D = p.determinizations;

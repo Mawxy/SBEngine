@@ -43,6 +43,19 @@ The search takes after Stockfish, adapted for hidden tiles. Stockfish searches o
 
 **Known limitation:** inside one sample the search knows the opponent's tiles and the draw order (strategy fusion). Averaging over samples and the information-set network reduce this but don't remove it.
 
+### Draws the search cannot foresee (2026-12-12)
+`SearchParams::play_chance_draws` takes the draw order away from the search in play decisions: a draw is a random pick from the tiles left in the boneyard and the search averages over them (up to 6 at the first draw on a line, then 3, then 2), as the all-tiles-visible read already did. The opponent's tiles are still visible inside a sample. It is off by default.
+
+Full games against the engine without it, trained models, learned bidding, same deals with seats swapped:
+
+| engine | search | setting | games | win % | 95% range |
+|---|---|---|---|---|---|
+| chips | 12 x 4000 | random draws in play | 8,082 | 54.5 | 53.5 to 55.4 |
+| equity | 12 x 4000 | random draws in play | 3,148 | 52.7 | 51.1 to 54.2 |
+| equity | 12 x 4000 | in play and in the searches behind a bid | 3,148 | 52.0 | 50.4 to 53.5 |
+
+It costs time: averaging over draws rules out solve first, and a play decision at 32 x 20000 takes 201 ms instead of 44 by chips and 238 instead of 69 by equity (a hand 2.55 s instead of 1.10, and 3.26 s instead of 1.61; before the speed work a hand took 3.50 and 4.69 s). `sbsweep --param chance_draws` (also `chance_width`, `chance_full`) tests it; `sbbench --chance 1` times it.
+
 ### Speed (2026-12-11)
 Measured with `sbbench` on a Ryzen 7 3800XT, one thread, trained models, 32 samples x 20000 nodes, processor time (the machine was busy, so wall time would mislead).
 
