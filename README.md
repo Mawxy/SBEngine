@@ -63,6 +63,16 @@ What changed:
 
 Solve first is on for every position after the lead. It is off for the 28-tile positions (bids and the lead) because `bid_calibration` and the post-search calibration were fitted to what the deepening search returns there; `SB_SOLVE_TILES=28` turns it on for those too, and `sbsweep --param solve_tiles` tests either against the old search in full games. `SB_SOLVE=<n>` sets the cap as a multiple of the node budget, `SB_SOLVE=off` restores the old search everywhere.
 
+**Strength is unchanged, as far as an hour of games can tell.** Full games by chips against the old search, 12 samples x 4000 nodes, trained models, same deals with seats swapped:
+
+| | games | win % | 95% range |
+|---|---|---|---|
+| Solve first after the lead (the default) | 3,280 | 49.1 | 47.6 to 50.6 |
+| Solve first everywhere (`SB_SOLVE_TILES=28`) | 3,278 | 50.6 | 49.1 to 52.1 |
+| Bid searches reused within an auction | 3,638 | 50.1 | 48.6 to 51.5 |
+
+More exact deals did not win more games: the engine was already at what sampling perfect-information deals can give, so the gain is time. The equity engine and the 64 x 20000 setting were not tested this way.
+
 ## Ways to use it
 | | Browser | Windows app |
 |---|---|---|
