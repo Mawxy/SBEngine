@@ -197,9 +197,11 @@ int run_rollout(std::map<std::string, std::string>& a) {
             }
             const double m = x.wins / (2.0 * x.pairs);
             const double se = std::sqrt(std::max(0.0, x.sq / x.pairs - m * m) / x.pairs);
-            o << "| " << s.me << "-" << s.opp << " | " << jn[s.jockey] << " | " << 2 * x.pairs << " | " << fmt("%.1f", 100 * m) << " | "
-              << fmt("%.1f", 100 * (m - 1.96 * se)) << " to " << fmt("%.1f", 100 * (m + 1.96 * se)) << " | " << fmt("%.1f", table)
-              << " | " << fmt("%+.1f", 100 * m - table) << " | " << fmt("%.1f", x.hands / (2.0 * x.pairs)) << " |\n";
+            const char* f = x.pairs >= 10000 ? "%.2f" : "%.1f";  // long runs are read to the hundredth
+            const char* fd = x.pairs >= 10000 ? "%+.2f" : "%+.1f";
+            o << "| " << s.me << "-" << s.opp << " | " << jn[s.jockey] << " | " << 2 * x.pairs << " | " << fmt(f, 100 * m) << " | "
+              << fmt(f, 100 * (m - 1.96 * se)) << " to " << fmt(f, 100 * (m + 1.96 * se)) << " | " << fmt(f, table)
+              << " | " << fmt(fd, 100 * m - table) << " | " << fmt("%.1f", x.hands / (2.0 * x.pairs)) << " |\n";
         }
         const double el = std::chrono::duration<double>(Clock::now() - t0).count();
         o << "\n" << done_pairs << " of " << total << " pairs done. " << (fin ? "Finished" : "Running") << ", " << fmt("%.1f", el / 3600)

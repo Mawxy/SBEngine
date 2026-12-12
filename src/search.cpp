@@ -499,22 +499,33 @@ std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p, Search
 }
 
 namespace {
-// Equity points the post is actually worth, given the search's raw estimate, at a smaller pool
-// of m chips. Knots from `sbcheck post`; straight lines between them.
-double post_calibration(int m, double raw) {
+// Equity points the post is actually worth, given the search's raw estimate, at pools of lo (the
+// smaller) and hi chips. Knots by the smaller pool from `sbcheck post`; straight lines between them.
+// The constant a is what every hand gets on top of the slope. It was measured at level pools and is
+// scaled by lo / hi: when the pools are far apart the post moves the game little, the raw estimate
+// already says so, and the full constant would put points back that are not there (2026-12-06, table9:
+// 6.9 used against 1.6 actual at 10-30). A negative constant is left alone.
+double post_calibration(int lo, int hi, double raw) {
     struct Knot {
         int pool;
         double a, b;
     };
-    static const Knot k[] = {{2, -2.4, 0.81}, {3, -1.2, 0.69}, {5, 4.7, 0.50}, {10, 5.6, 0.48}, {30, 2.6, 0.50}};
+    static const Knot k[] = {{2, -1.9, 0.81}, {3, 0.7, 0.63}, {5, 1.6, 0.54}, {10, 5.3, 0.46}, {20, 2.1, 0.57}, {30, 3.0, 0.48}};
     constexpr int n = sizeof k / sizeof k[0];
-    if (m <= k[0].pool) return k[0].a + k[0].b * raw;
-    for (int i = 1; i < n; ++i)
-        if (m <= k[i].pool) {
-            const double t = static_cast<double>(m - k[i - 1].pool) / (k[i].pool - k[i - 1].pool);
-            return (k[i - 1].a + t * (k[i].a - k[i - 1].a)) + (k[i - 1].b + t * (k[i].b - k[i - 1].b)) * raw;
-        }
-    return k[n - 1].a + k[n - 1].b * raw;
+    double a = k[n - 1].a, b = k[n - 1].b;
+    if (lo <= k[0].pool) {
+        a = k[0].a, b = k[0].b;
+    } else {
+        for (int i = 1; i < n; ++i)
+            if (lo <= k[i].pool) {
+                const double t = static_cast<double>(lo - k[i - 1].pool) / (k[i].pool - k[i - 1].pool);
+                a = k[i - 1].a + t * (k[i].a - k[i - 1].a);
+                b = k[i - 1].b + t * (k[i].b - k[i - 1].b);
+                break;
+            }
+    }
+    if (a > 0 && hi > lo && lo > 0) a *= static_cast<double>(lo) / hi;
+    return a + b * raw;
 }
 }  // namespace
 
@@ -704,9 +715,12 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         // by how much depends on the score. Measured by `sbcheck post` (2026-11-07, 50,000 deals at
         // 64 x 20000): each deal played with each side holding the post, against the search's own
         // estimate beforehand. The best straight line actual = a + b x estimate, by the smaller pool.
+        // Measured again 2026-12-06 on table9 (48,000 deals at twelve scores, unequal ones included):
+        // knots refitted, and the constant scaled by smaller pool / bigger pool.
         // (The learned chip model is not used here: chips times a local slope misjudges the post late
         // in the game, e.g. at 2-2 it gave 24 points against an actual 55.)
-        const double target = post_calibration(std::min(v.pool(me), v.pool(opp)), gap0);
+        const double target =
+            post_calibration(std::min(v.pool(me), v.pool(opp)), std::max(v.pool(me), v.pool(opp)), gap0);
         const double shift = (gap0 - target) / 2;
         // Quick: the price taken off the pools where the unpaid line ended.
         const auto quick_win = [&, best_i](int c) {
