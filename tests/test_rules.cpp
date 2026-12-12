@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <numeric>
 #include <random>
+#include <sstream>
 
 #include "../src/met.h"
 #include "../src/search.h"
@@ -1025,6 +1026,50 @@ static void test_sbg_irregularities() {
         CHECK(has(rec, x));
 }
 
+// A record with BotArena's later columns filled in on every action line: clock (col 44), GWC%
+// (col 50) and a { } comment (col 56). None of them may change what is read: the status and the
+// points sit before them.
+static std::string with_later_columns(const std::string& rec, int* marked = nullptr) {
+    std::string noted;
+    int k = 0;
+    std::istringstream in(rec);
+    for (std::string l; std::getline(in, l);) {
+        if (!l.empty() && (l[0] == ' ' || std::isdigit(static_cast<unsigned char>(l[0])))) {
+            size_t cols = 0;
+            for (unsigned char c : l) cols += (c & 0xC0) != 0x80;  // code points, not bytes
+            const size_t to = ++k % 3 == 0 ? 50 : 44;              // every third line has no clock
+            l.append(cols < to ? to - cols : 1, ' ');
+            if (to == 44) l += "0:04  ";
+            l += k % 2 ? "64.20 {better was [6-5] \xE2\x86\x90, or \\{5-4 R\\} +10 domino}" : "7.50";
+        }
+        noted += l + "\n";
+    }
+    if (marked) *marked = k;
+    return noted;
+}
+
+static void test_sbg_gwc_and_comments() {
+    // A whole bot vs bot game (Both Sides), with and without the later columns.
+    Session s;
+    std::string st = s.command("arena 3");
+    for (int n = 0; n < 600 && !has(st, "\"phase\":\"gameover\""); ++n) {
+        if (has(st, "\"phase\":\"handover\"")) { st = s.command("next"); continue; }
+        const std::string b = s.command("botchoice 2 300 1");
+        const size_t i = b.find("\"move\":\"");
+        st = s.command("move " + b.substr(i + 8, b.find('"', i + 8) - i - 8));
+    }
+    CHECK(has(st, "\"phase\":\"gameover\""));
+    const std::string rec = drop_tags(json_text(s.command("record")), {"Mode", "Seed"});
+    int marked = 0;
+    const std::string noted = with_later_columns(rec, &marked);
+    CHECK(marked > 20);
+    const std::string a = s.command("import\n" + rec), b = s.command("import\n" + noted);
+    CHECK(has(a, "\"ok\":true"));
+    CHECK(has(b, "\"ok\":true"));
+    CHECK(!json_strings(a, "log").empty());
+    CHECK(json_strings(a, "log") == json_strings(b, "log"));
+}
+
 static void test_sbg_one_side_draws() {
     // One Side + Draws: the opponent's deal is rebuilt from their plays, what they held and what they drew.
     const char* rec = R"([Format "One Side + Draws"]
@@ -1092,6 +1137,17 @@ score: you 060, opp 015
     CHECK(has(out, "[Format \"Both Sides\"]"));  // every tile is known now
     CHECK(has(out, "P2: [0-6] [1-4] [2-2] [2-4] [4-4] [4-5] [4-6]"));
     CHECK(has(out, "14 P2    draw [0-1]"));
+    // The same hand as plain One Side (no opp draws: line): what the opponent held at the end is
+    // revealed only because the last play says domino, and the later columns come after that word.
+    std::string one = rec;
+    one.replace(one.find("One Side + Draws"), 16, "One Side");
+    const size_t od = one.find("opp draws:");
+    one.erase(od, one.find('\n', od) - od + 1);
+    const auto plain = json_strings(s.command("import\n" + one), "log");
+    CHECK(std::count(plain.begin(), plain.end(), "reveal 33") == 1);
+    const std::string imp2 = s.command("import\n" + with_later_columns(one));
+    CHECK(has(imp2, "\"ok\":true"));
+    CHECK(json_strings(imp2, "log") == plain);
 }
 
 static void test_bid_units() {
@@ -1300,6 +1356,7 @@ int main() {
     test_sbg_round_trip();
     test_sbg_irregularities();
     test_sbg_one_side_draws();
+    test_sbg_gwc_and_comments();
     test_table_both_hands();
     test_chance_draws();
     test_notation();

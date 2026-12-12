@@ -12,8 +12,11 @@
 // Two request kinds on every move endpoint:
 //   - .sbg (BotArena engine integration): the body is a One Side .sbg transcript (text/plain),
 //     or JSON with an "sbg" or "prompt" text field. The engine imports it (sbcli "import"),
-//     replays it, analyzes the position and replies with its move: plain text ("play 4-5 to right",
-//     "draw", "bid 015") for a text request, otherwise JSON {"action","move","target","comment"}.
+//     replays it, analyzes the position and replies with its move. JSON (what the arena asks for)
+//     carries the fields of the BotArena move API v1.2: action, moveText, tile, arm, bid, bidPoints,
+//     gwc (N+ only: its chance of winning the game, in percent), matchId. Beside them stay the
+//     fields the arena has read from us since 2026-11: move, target, line, comment. A request that
+//     does not accept JSON gets the moveText alone ("[4-5] →", "bid 015", "accept 015", "draw").
 //   - OBDP v1.2 JSON (hand + openEnds): answered with the sbcli "position" command.
 //
 //   node arena/obdp_server.mjs --sbcli PATH [--models DIR] [--port 8080] [--dets 32] [--nodes 20000]
@@ -114,6 +117,53 @@ const DIRWORD = { C: "center", L: "left", R: "right", U: "up", D: "down" };
 // ⥊ / ⥋: the non-double lead since the .sbg spec of 2026-12 (higher pip left / right). ↔ is the old glyph.
 const ARROW = { "↕": "C", "↔": "C", "⥊": "C", "⥋": "C", "◎": "C", "○": "C", "←": "L", "→": "R", "↑": "U", "↓": "D" };
 const tileRe = /\[(\d)\D?(\d)\]/;
+const GLYPH = { L: "←", R: "→", U: "↑", D: "↓" };
+
+// The last two columns of an action line can hold anything and are not needed to pick a move:
+// GWC% (col 50, "64.20", written once a bot sends gwc) and a { ... } comment (col 56, PGN style,
+// with \{ \} \\ escaped). Both are taken out before the transcript is read, here and by the
+// engine: a comment can quote a play ("{better was [6-5] ←}"), and sbcli builds before 2026-12-11
+// read the status and the points from the end of the line. Tags and hand headers are left alone.
+function cleanTranscript(text) {
+  return text.replace(/\r/g, "").split("\n").map((l) => {
+    if (/^\s*[\[#]/.test(l) || (!l.includes("{") && !/\d\.\d/.test(l))) return l;
+    let out = "", inComment = false;
+    for (let i = 0; i < l.length; i++) {
+      const c = l[i];
+      if (inComment) { if (c === "\\") i++; else if (c === "}") inComment = false; }
+      else if (c === "{") inComment = true;
+      else out += c;
+    }
+    return out.replace(/\s+\d{1,3}\.\d{1,2}\s*$/, "").replace(/\s+$/, "");
+  }).join("\n");
+}
+
+// Replies in the shape of the BotArena move API v1.2 (protocol tab, 2026-12-11).
+//   play:    action "play", moveText "[4-2] →", tile {top, bottom, id}, arm
+//   draw:    action "draw";  pass: action "pass"
+//   bid:     action "bid", bid (chips), bidPoints, moveText "bid 015"
+//   no bid:  action "pass", bid 0, moveText "no bid"      (the API has no "no bid" action)
+//   accept:  action "pass", bid 0, moveText "accept 015"
+// a and b are the pips as written: layout order for a play on an arm, high pip first for a lead.
+// move, target, line and amount are what the arena read from us before these fields existed.
+// ev is in equity points from our side (-50 lost .. +50 won). A play can end the game, so it may
+// read 0 or 100; a pass in the auction cannot, and its value carries the bidding correction, so it
+// is kept inside 0.01 .. 99.99.
+const gwcOf = (ev, open = false) => {
+  if (ev === null || ev === undefined || !Number.isFinite(ev)) return {};
+  const [lo, hi] = open ? [0.01, 99.99] : [0, 100];
+  return { gwc: Math.round(Math.max(lo, Math.min(hi, 50 + ev)) * 100) / 100 };
+};
+function playReply(a, b, dir, comment, ev) {
+  const arm = DIRWORD[dir] || "center", mv = `${a}-${b}`;
+  const glyph = arm === "center" ? (+a === +b ? "↕" : +a > +b ? "⥊" : "⥋") : GLYPH[dir];
+  return { action: "play", moveText: `[${mv}] ${glyph}`, tile: { top: +a, bottom: +b, id: `${Math.min(a, b)}-${Math.max(a, b)}` }, arm, ...gwcOf(ev),
+           move: mv, target: arm, line: `play ${mv} to ${arm}`, comment };
+}
+const plainReply = (action, comment) => ({ action, moveText: action, line: action, comment });
+const bidReply = (points, comment) => ({ phase: "bidding", action: "bid", bid: points / 5, bidPoints: points, moveText: `bid ${pts3(points / 5)}`, amount: points, line: `bid ${pts3(points / 5)}`, comment });
+const noBidReply = (comment, ev) => ({ phase: "bidding", action: "pass", bid: 0, moveText: "no bid", ...gwcOf(ev, true), line: "no bid", comment });
+const acceptReply = (points, comment) => ({ phase: "bidding", action: "pass", bid: 0, moveText: `accept ${pts3(points / 5)}`, amount: points, line: `accept ${pts3(points / 5)}`, comment });
 
 // BotArena turn prompts are .sbg-like but not always valid .sbg (the you: line is the current rack,
 // not the deal; other tags and score lines). This reads what a decision needs: my rack, the tiles
@@ -172,7 +222,7 @@ function parseTurnPrompt(text) {
 
 async function promptMove(E, text) {
   const t = parseTurnPrompt(text);
-  if (t.bidding) return [200, { action: "no bid", line: "no bid", comment: `${E.bot.name} passes (bid read from a non-standard prompt)` }];
+  if (t.bidding) return [200, noBidReply(`${E.bot.name} passes (bid read from a non-standard prompt)`)];
   if (!t.rack.length) return [400, { error: "INVALID_SBG", message: "no rack found (expected a you: line with your tiles)" }];
   const mine = Math.max(1, Math.round((t.target - t.opp) / 5)), theirs = Math.max(1, Math.round((t.target - t.you) / 5));
   let cmd = `position ${t.rack.join(" ")} plays ${t.plays.join(" ")} pools ${mine} ${theirs}`;
@@ -180,7 +230,7 @@ async function promptMove(E, text) {
   cmd += ` search ${dets} ${nodes} ${++seq}`;
   const r = await E.send(cmd);
   if (!r.ok) return [400, { error: "INVALID_SBG", message: r.error }];
-  if (r.action !== "play") return [200, { action: r.action, line: r.action, comment: r.action === "draw" ? "No legal play" : "No legal play, boneyard empty" }];
+  if (r.action !== "play") return [200, plainReply(r.action, r.action === "draw" ? "No legal play" : "No legal play, boneyard empty")];
   const bad = rejectedPlays(text);
   if (bad.has(playKey(r.tile, r.dir))) {
     // The board built from this prompt is wrong (the referee threw this play out). Without a board
@@ -189,18 +239,17 @@ async function promptMove(E, text) {
     for (const tl of [hiLo(r.tile), ...t.rack.map(hiLo).filter((x) => x !== hiLo(r.tile))])
       for (const d of ["L", "R", "U", "D"])
         if (!bad.has(playKey(tl, d))) {
-          const mv = `${tl[0]}-${tl[1]}`, arm = DIRWORD[d];
-          return [200, { action: "play", move: mv, arm, target: arm, line: `play ${mv} to ${arm}`, comment: `${mv} to ${arm} (board unknown after a rejected play)` }];
+          return [200, playReply(tl[0], tl[1], d, `${tl[0]}-${tl[1]} to ${DIRWORD[d]} (board unknown after a rejected play)`)];
         }
   }
-  const arm = DIRWORD[r.dir] || "right";
-  let mv;
-  if (r.dir === "C") mv = `${Math.max(+r.tile[0], +r.tile[1])}-${Math.min(+r.tile[0], +r.tile[1])}`;
+  const dir = DIRWORD[r.dir] ? r.dir : "R";
+  let a, b;
+  if (dir === "C") [a, b] = [Math.max(+r.tile[0], +r.tile[1]), Math.min(+r.tile[0], +r.tile[1])];
   else {
     const other = +r.tile[0] === r.endPip ? +r.tile[1] : +r.tile[0];
-    mv = r.dir === "R" || r.dir === "U" ? `${r.endPip}-${other}` : `${other}-${r.endPip}`;
+    [a, b] = dir === "R" || dir === "U" ? [r.endPip, other] : [other, r.endPip];
   }
-  return [200, { action: "play", move: mv, arm, target: arm, line: `play ${mv} to ${arm}`, comment: `${mv} to ${arm}${r.points ? `, scoring ${r.points}` : ""}` }];
+  return [200, playReply(a, b, dir, `${a}-${b} to ${DIRWORD[dir]}${r.points ? `, scoring ${r.points}` : ""}`)];
 }
 
 // The written order of a non-double lead cannot be trusted. The .sbg spec says the first pip is
@@ -276,7 +325,7 @@ const playKey = (tile, dir) => (+tile[0] >= +tile[1] ? tile[0] + tile[1] : tile[
 // A turn prompt -> the engine's move for "you". Valid One Side .sbg is replayed in full (history
 // and inference); anything the strict reader rejects goes through parseTurnPrompt instead.
 function sbgMove(E, text, opts = {}) {
-  text = normalizeLead(text);
+  text = normalizeLead(cleanTranscript(text));
   const header = text.split("\n").filter((l) => /^\s*#/.test(l)).pop() || "";
   const nonJockey = /The Post\s*\(opp\)/i.test(header);
   const bad = rejectedPlays(text);
@@ -328,26 +377,37 @@ function sbgMove(E, text, opts = {}) {
       if (st.bid && st.bid.current > 0) n = "a";      // the jockey has bid over us: let it lead
       else if (+n.slice(1) > 5) n = "b5";             // opening: 5 at most
     }
-    if (n === "a") return [200, { action: "accept", amount: st.bid.current * 5, line: `accept ${pts3(st.bid.current)}`, comment: `${E.bot.name} accepts` + note }];
+    // gwc: the engine's chance of winning the game after this action, in percent. Only when it plays
+    // by equity (N+) and the number belongs to the action sent: a play it searched, or passing the
+    // auction (the jockey then leads for nothing, which is one of the two lines a bid analysis prices).
+    // A bid or an accept changes hands at a price the analysis does not report, so those go without.
+    const byEquity = a.unit === "equity";
+    if (n === "a") return [200, acceptReply(st.bid.current * 5, `${E.bot.name} accepts` + note)];
     if (/^b\d+$/.test(n)) {
       const points = +n.slice(1);  // the engine writes bids in points (b15 = 3 chips), not chips
-      if (points === 0) return [200, { action: "no bid", line: "no bid", comment: `${E.bot.name} passes` + note }];
-      return [200, { action: "bid", amount: points, line: `bid ${String(points).padStart(3, "0")}`, comment: `${E.bot.name} bids ${points}` + note }];
+      if (points === 0) {
+        // Values in a bid analysis are from Seat 1's side; passing means the other seat leads.
+        const theyLead = st.me === 1 ? a.seat2Leads : -a.seat1Leads;
+        return [200, noBidReply(`${E.bot.name} passes` + note, byEquity && a.kind === "bid" ? theyLead : null)];
+      }
+      return [200, bidReply(points, `${E.bot.name} bids ${points}` + note)];
     }
-    if (n[0] === "d") return [200, { action: "draw", line: "draw", comment: "No legal play" }];
-    if (n === "p") return [200, { action: "pass", line: "pass", comment: "No legal play, boneyard empty" }];
+    if (n[0] === "d") return [200, plainReply("draw", "No legal play")];
+    if (n === "p") return [200, plainReply("pass", "No legal play, boneyard empty")];
     const tile = n.slice(0, 2), dir = (n.split("@")[1] || "")[0];
+    const gw = byEquity ? ev : null;
     if (!dir) {
-      const mv = `${Math.max(+tile[0], +tile[1])}-${Math.min(+tile[0], +tile[1])}`;  // high pip first: how BotArena writes the lead ([6-4] ⥊)
-      return [200, { action: "play", move: mv, arm: "center", target: "center", line: `play ${mv} to center`, comment: `Lead ${mv}` + note }];
+      // High pip first: how BotArena writes the lead ([6-4] ⥊).
+      const hi = Math.max(+tile[0], +tile[1]), lo = Math.min(+tile[0], +tile[1]);
+      return [200, playReply(hi, lo, "C", `Lead ${hi}-${lo}` + note, gw)];
     }
     const end = (st.layout.ends || []).find((e) => e.dir === dir);
     const match = end ? end.pip : +tile[0];
     const other = +tile[0] === match ? +tile[1] : +tile[0];
-    // Layout-consistent orientation (.sbg spec): right and up [matching-outward], left and down [outward-matching].
-    const mv = dir === "R" || dir === "U" ? `${match}-${other}` : `${other}-${match}`;
-    const target = ARM[dir] || "right";
-    return [200, { action: "play", move: mv, arm: target, target, line: `play ${mv} to ${target}`, comment: `${mv} to ${target}` + note }];
+    // Layout-consistent orientation (.sbg spec, section 5): right and up [matching-outward], left and down [outward-matching].
+    const [pa, pb] = dir === "R" || dir === "U" ? [match, other] : [other, match];
+    const d = ARM[dir] ? dir : "R";
+    return [200, playReply(pa, pb, d, `${pa}-${pb} to ${ARM[d]}` + note, gw)];
   });
 }
 
@@ -417,6 +477,8 @@ const server = http.createServer((req, res) => {
             // BotArena reads the JSON "move" field for every action (seen 2026-11-10: a bid or accept
             // reply without it halted the duel with 'Cannot parse engine move from: ""').
             if (status === 200 && out && out.move === undefined && out.line) out.move = out.line;
+            const mid = /^\s*\[MatchID\s+"([^"]*)"\]/im.exec(sbgText);
+            if (status === 200 && out && mid && mid[1]) out.matchId = mid[1];
           } else if (parsed === undefined) {
             [status, out] = [400, { error: "INVALID_REQUEST", message: "send a One Side .sbg transcript (text/plain) or JSON" }];
           } else {
@@ -429,9 +491,9 @@ const server = http.createServer((req, res) => {
     const textReply = wantText && status === 200 && out && out.line;
     res.writeHead(status, {
       "Content-Type": textReply ? "text/plain; charset=utf-8" : "application/json", "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization",
     });
-    res.end(out === null ? "" : textReply ? out.line : JSON.stringify(out));
+    res.end(out === null ? "" : textReply ? (out.moveText || out.line) : JSON.stringify(out));
     const entry = { time: new Date().toISOString(), bot: botKey, ...(variantName ? { variant: variantName } : {}), method: req.method, url: req.url, from: req.headers["x-forwarded-for"] || req.socket.remoteAddress, ua: req.headers["user-agent"], type: req.headers["content-type"], accept: req.headers["accept"], sent: textReply ? "text" : "json", body: parsed ?? (body || undefined), status, reply: out, ms: Date.now() - t0 };
     fs.appendFile(logFile, JSON.stringify(entry) + "\n", () => {});
     console.log(`${entry.time} ${botKey ? "[" + botKey + "] " : ""}${req.method} ${req.url} -> ${status} ${out && out.move !== undefined ? out.move ?? out.action : ""} (${entry.ms} ms)`);

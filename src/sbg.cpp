@@ -190,6 +190,27 @@ SbgImport sbg_import(const std::string& text) {
     for (std::string raw; !stop && std::getline(in, raw);) {
         ++ln;
         if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+        // { ... } comments (the last column of an action line, as in PGN) are taken out before the
+        // line is read; inside one, \{ \} and \\ are literals. Tags and hand headers are left alone.
+        if (raw.find('{') != std::string::npos) {
+            const size_t f = raw.find_first_not_of(" \t");
+            if (f != std::string::npos && raw[f] != '[' && raw[f] != '#') {
+                std::string out;
+                bool in_comment = false;
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    const char c = raw[i];
+                    if (in_comment) {
+                        if (c == '\\') ++i;
+                        else if (c == '}') in_comment = false;
+                    } else if (c == '{') {
+                        in_comment = true;
+                    } else {
+                        out += c;
+                    }
+                }
+                raw = out;
+            }
+        }
         const std::string t = trim(raw);
         if (t.empty()) continue;
         if (t.rfind("===", 0) == 0) {
@@ -290,12 +311,26 @@ SbgImport sbg_import(const std::string& text) {
         Ev ev;
         ev.line = ln;
         std::string status;
+        // The columns after the status, right to left: GWC% (col 50, a bare percentage with two
+        // decimals such as 64.20, or xx.x) and the clock (col 44, 0:04). Neither is needed.
+        const auto is_gwc = [](const std::string& x) {
+            const size_t dot = x.find('.');
+            if (dot == std::string::npos || dot == 0 || dot > 3 || x.find('.', dot + 1) != std::string::npos) return false;
+            for (size_t i = 0; i < x.size(); ++i)
+                if (i != dot && !std::isdigit(static_cast<unsigned char>(x[i]))) return false;
+            const size_t dec = x.size() - dot - 1;
+            return dec == 2 || (dec == 1 && dot >= 2);
+        };
+        if (!w.empty() && is_gwc(w.back())) w.pop_back();
         if (!w.empty() && w.back().find(':') != std::string::npos && std::isdigit(static_cast<unsigned char>(w.back()[0]))) w.pop_back();  // clock
         if (w.size() >= 2 && (lower(w.back()) == "starts" || lower(w.back()) == "start") && seat_of(w[w.size() - 2]) >= 0) {
             w.resize(w.size() - 2);
         } else if (!w.empty()) {
             const std::string st = lower(w.back());
-            if (st == "spinner" || st == "domino" || st == "blocked" || st == "miscount" || st == "bogus") status = st, w.pop_back();
+            // forfeit (a draw made while holding a play: the game goes to the opponent) is read and
+            // dropped; the score line that follows says the game is over.
+            if (st == "spinner" || st == "domino" || st == "blocked" || st == "miscount" || st == "bogus" || st == "forfeit")
+                status = st, w.pop_back();
         }
         if (!w.empty()) {
             std::string p = w.back();
