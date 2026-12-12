@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 
@@ -1288,7 +1289,271 @@ static void test_bid_low_chips() {
     CHECK(raises >= n - 2);
 }
 
+// ---------------------------------------------------------------- speed work of 2026-12-11
+// Everything below checks that a faster way gives the answer the plain way gives.
+
+// A random position some plays into a hand (tiles each, boneyard size, pools as given).
+static Game random_position(std::mt19937_64& rng, int tiles, int bone, int pool0, int pool1, int plies) {
+    std::array<int8_t, kNumTiles> o;
+    std::iota(o.begin(), o.end(), int8_t{0});
+    portable_shuffle(o.data(), kNumTiles, rng);
+    Snapshot snap;
+    snap.phase = Phase::Play;
+    snap.to_move = int(rng() % 2);
+    snap.pool = {pool0, pool1};
+    for (int k = 0; k < tiles; ++k) {
+        snap.hand[0] |= tile_bit(o[k]);
+        snap.hand[1] |= tile_bit(o[tiles + k]);
+    }
+    for (int k = 0; k < bone; ++k) snap.boneyard.push_back(o[2 * tiles + k]);
+    Game g;
+    g.load(snap);
+    for (int i = 0; i < plies && g.phase() == Phase::Play; ++i) {
+        const auto acts = g.legal_actions();
+        Game c = g;
+        c.apply(acts[rng() % acts.size()]);
+        if (c.phase() != Phase::Play) break;  // keep a position that is still being played
+        g = c;
+    }
+    return g;
+}
+
+// Move list, count after a play and pip totals: the fast versions against the plain ones.
+static void test_fast_paths() {
+    std::mt19937_64 rng(2026);
+    for (int game = 0; game < 400; ++game) {
+        Game g;
+        g.new_game(rng);
+        g.force_leader(int(rng() % 2));
+        while (g.phase() == Phase::Play) {
+            std::vector<Action> ref;  // the list as it was built before: Layout::targets per playable tile
+            if (g.layout().empty()) {
+                if (g.forced_lead() >= 0) ref.push_back(Action::play(g.forced_lead(), kTargetLead));
+                else
+                    for (TileMask m = g.hand(g.to_move()); m; m &= m - 1) ref.push_back(Action::play(first_tile(m), kTargetLead));
+            } else {
+                std::vector<int8_t> tg;
+                for (TileMask m = g.hand(g.to_move()) & g.layout().playable_mask(); m; m &= m - 1) {
+                    tg.clear();
+                    g.layout().targets(first_tile(m), tg);
+                    for (int8_t x : tg) ref.push_back(Action::play(first_tile(m), x));
+                }
+                if (ref.empty()) ref.push_back(g.boneyard_size() > 0 ? Action::draw() : Action::pass());
+            }
+            Action buf[Game::kMaxPlayMoves];
+            const int n = g.play_moves(buf);
+            CHECK(std::vector<Action>(buf, buf + n) == ref);
+            CHECK(g.legal_actions() == ref);
+            for (const Action& a : ref) {
+                if (a.kind != Action::Play) continue;
+                Layout l = g.layout();
+                l.play(a.tile, a.target);
+                CHECK_EQ(g.layout().count_after(a.tile, a.target), l.count());
+            }
+            for (int p = 0; p < 2; ++p) {
+                int s = 0;
+                for (TileMask m = g.hand(p); m; m &= m - 1) s += tile_pips(first_tile(m));
+                CHECK_EQ(pip_total(g.hand(p)), s);
+            }
+            g.apply(ref[rng() % ref.size()]);
+        }
+    }
+    CHECK_EQ(pip_total(kAllTiles), 168);
+}
+
+// The network evaluation (SSE2 / AVX2) against the plain loops, to the last bit.
+static float nn_eval_plain(const NNWeights& w, const int* idx, int n) {
+    float h1[kNNH1];
+    for (int k = 0; k < kNNH1; ++k) h1[k] = w.b1[k];
+    for (int i = 0; i < n; ++i) {
+        const float* row = w.w1[idx[i]];
+        for (int k = 0; k < kNNH1; ++k) h1[k] += row[k];
+    }
+    for (int k = 0; k < kNNH1; ++k) h1[k] = std::min(std::max(h1[k], 0.0f), 1.0f);
+    float h2[kNNH2];
+    for (int j = 0; j < kNNH2; ++j) h2[j] = w.b2[j];
+    for (int k = 0; k < kNNH1; ++k) {
+        const float a = h1[k];
+        if (a == 0.0f) continue;
+        const float* row = w.w2[k];
+        for (int j = 0; j < kNNH2; ++j) h2[j] += a * row[j];
+    }
+    float y = w.b3;
+    for (int j = 0; j < kNNH2; ++j) y += w.w3[j] * std::min(std::max(h2[j], 0.0f), 1.0f);
+    return y;
+}
+
+static void test_nn_same_bits() {
+    static NNWeights w;
+    std::mt19937_64 rng(31337);
+    const auto rnd = [&](float scale) { return (static_cast<float>(rng() % 20001) / 10000.0f - 1.0f) * scale; };
+    for (auto& row : w.w1)
+        for (float& x : row) x = rnd(0.35f);
+    for (float& x : w.b1) x = rnd(0.5f);
+    for (auto& row : w.w2)
+        for (float& x : row) x = rnd(0.6f);
+    for (float& x : w.b2) x = rnd(0.5f);
+    for (float& x : w.w3) x = rnd(2.0f);
+    w.b3 = rnd(1.0f);
+    int same = 0;
+    for (int k = 0; k < 20000; ++k) {  // real positions' features, so the mix of active inputs is the real one
+        const Game g = random_position(rng, 3 + int(rng() % 5), int(rng() % 9), 30, 30, int(rng() % 8));
+        int idx[kNNMaxActive];
+        const int n = nn_features(g, idx);
+        const float a = nn_eval(w, idx, n), b = nn_eval_plain(w, idx, n);
+        same += std::memcmp(&a, &b, sizeof a) == 0;
+    }
+    CHECK_EQ(same, 20000);
+}
+
+// Solve first: where the solver finishes it must give the values the deepening search ends on
+// (chips and equity, pools from comfortable to nearly out), and where it does not finish the
+// deepening search must run exactly as if nothing had been tried.
+static void test_solve_first() {
+    std::mt19937_64 rng(4711);
+    static const int pools[][2] = {{30, 30}, {17, 22}, {9, 6}, {4, 5}, {2, 3}, {1, 2}, {3, 1}, {30, 2}, {1, 1}, {12, 12}};
+    for (int equity = 0; equity < 2; ++equity) {
+        SearchParams ps;  // solver, never capped in practice
+        ps.equity = equity != 0;
+        ps.jockey_value = equity ? 0 : 1.5;
+        ps.nodes_per_det = 2'000'000;
+        ps.solve_first = 50'000'000;
+        ps.solve_first_tiles = 28;
+        SearchParams pl = ps;  // the deepening search alone
+        pl.solve_first = 0;
+        Searcher solver(ps, 18), plain(pl, 18);
+        int both = 0;
+        for (int i = 0; i < 500; ++i) {
+            const int* pp = pools[i % 10];
+            const Game g = random_position(rng, 4 + int(rng() % 4), int(rng() % 9), pp[0], pp[1], int(rng() % 6));
+            const auto acts = g.legal_actions();
+            std::vector<int> a, b;
+            const int64_t w0 = solver.wasted_nodes();
+            solver.root_values(g, acts, a);
+            plain.root_values(g, acts, b);
+            CHECK(solver.wasted_nodes() == w0);  // it finished
+            CHECK(solver.last_exact());
+            if (plain.last_exact()) {
+                ++both;
+                CHECK(a == b);
+            }
+        }
+        CHECK(both >= 450);
+
+        // Capped at a handful of nodes the attempt always fails: same values, depth and node count as without it.
+        SearchParams pc = ps, pq = ps;
+        pc.nodes_per_det = pq.nodes_per_det = 600;
+        pc.solve_first = 7;
+        pq.solve_first = 0;
+        Searcher capped(pc, 18), old(pq, 18);
+        for (int i = 0; i < 200; ++i) {
+            const Game g = random_position(rng, 7, 14, 30, 30, int(rng() % 4));
+            const auto acts = g.legal_actions();
+            if (acts.size() < 2) continue;
+            std::vector<int> a, b;
+            const int64_t n0 = capped.nodes(), w0 = capped.wasted_nodes(), m0 = old.nodes();
+            capped.root_values(g, acts, a);
+            old.root_values(g, acts, b);
+            CHECK(a == b);
+            CHECK_EQ(capped.last_depth(), old.last_depth());
+            CHECK(capped.last_exact() == old.last_exact());
+            CHECK_EQ((capped.nodes() - n0) - (capped.wasted_nodes() - w0), old.nodes() - m0);
+        }
+    }
+}
+
+// A searcher's table block comes from earlier searchers, never cleared: what they left must not
+// change anything (values, depth, node count).
+static void test_table_reuse() {
+    std::mt19937_64 rng(808);
+    SearchParams p;
+    p.nodes_per_det = 3000;
+    p.solve_first = 0;
+    std::vector<Game> pos;
+    for (int i = 0; i < 40; ++i) pos.push_back(random_position(rng, 7, 14, 30, 30, int(rng() % 5)));
+    std::vector<std::vector<int>> first(pos.size());
+    std::vector<int64_t> nodes(pos.size());
+    std::vector<int> depth(pos.size());
+    for (size_t i = 0; i < pos.size(); ++i) {
+        Searcher s(p, 15);
+        s.root_values(pos[i], pos[i].legal_actions(), first[i]);
+        nodes[i] = s.nodes();
+        depth[i] = s.last_depth();
+    }
+    for (size_t k = pos.size(); k-- > 0;) {  // again in another order, each on a block full of the others' entries
+        Searcher s(p, 15);
+        std::vector<int> v;
+        s.root_values(pos[k], pos[k].legal_actions(), v);
+        CHECK(v == first[k]);
+        CHECK_EQ(s.nodes(), nodes[k]);
+        CHECK_EQ(s.last_depth(), depth[k]);
+    }
+}
+
+// Later bid decisions in one auction reuse the first decision's searches; a new hand, a new
+// seed at the same bid, or the switch turned off all search again.
+static void test_bid_reuse() {
+    for (int equity = 0; equity < 2; ++equity) {
+        std::mt19937_64 rng(606 + equity);
+        SearchParams p;
+        p.equity = equity != 0;
+        p.determinizations = 6;
+        p.nodes_per_det = 1500;
+        p.bid_model = nullptr;
+        SearchParams off = p;
+        off.reuse_bid_search = false;
+        for (int k = 0; k < 12; ++k) {
+            std::array<int8_t, kNumTiles> order;
+            std::iota(order.begin(), order.end(), int8_t{0});
+            portable_shuffle(order.data(), kNumTiles, rng);
+            Game g;
+            g.set_jockey(0);
+            g.deal(order);
+            View v(1);  // the opener
+            v.new_game();
+            v.set_jockey(0);
+            v.start_hand(g.hand(1), -1);
+            p.seed = off.seed = 100 + k;
+            SearchStats st1, st2;
+            const BidEval first = analyze_bid(v, p, &st1);
+            const BidEval plain = analyze_bid(v, off);
+            CHECK(first.raw_lead_value == plain.raw_lead_value);  // the first call is an ordinary one
+            CHECK(first.suggestion == plain.suggestion);
+            // The auction goes on: I bid 1, the jockey raises to 2, and I am asked again with another seed.
+            View later = v;
+            later.observe(1, Action::make_bid(1));
+            later.observe(0, Action::make_bid(2));
+            p.seed = off.seed = 900 + k;
+            const BidEval again = analyze_bid(later, p, &st2);
+            CHECK(again.raw_lead_value == first.raw_lead_value);  // the same searches
+            CHECK(again.if_i_lead.out == first.if_i_lead.out);
+            CHECK_EQ(st2.nodes, st1.nodes);
+            const BidEval fresh = analyze_bid(later, off);  // switched off: this seed's own deals
+            p.seed = off.seed = 900 + k;
+            View same_bid = v;  // the opening position again with a new seed: new deals, not the kept ones
+            const BidEval resampled = analyze_bid(same_bid, p);
+            const BidEval resampled_off = analyze_bid(same_bid, off);
+            CHECK(resampled.raw_lead_value == resampled_off.raw_lead_value);
+            CHECK(resampled.raw_lead_value == fresh.raw_lead_value);  // both are seed 900 + k on this hand
+            // The same tiles dealt as a new hand are a new hand.
+            View next(1);
+            next.new_game();
+            next.set_jockey(0);
+            next.start_hand(g.hand(1), -1);
+            next.observe(1, Action::make_bid(1));
+            next.observe(0, Action::make_bid(2));
+            p.seed = off.seed = 5000 + k;
+            CHECK(analyze_bid(next, p).raw_lead_value == analyze_bid(next, off).raw_lead_value);
+        }
+    }
+}
+
 int main() {
+    test_fast_paths();
+    test_nn_same_bits();
+    test_solve_first();
+    test_table_reuse();
+    test_bid_reuse();
     test_bid_low_chips();
     test_sbg_starts_on_bidding_hand();
     test_session_equity();

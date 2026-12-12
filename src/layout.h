@@ -45,12 +45,16 @@ public:
 
     // Sum of all open ends (the All Fives count).
     int count() const;
+    // The count after playing t on target (a legal play), without changing the layout.
+    int count_after(int t, int target) const;
 
     // Every tile that could be placed somewhere right now.
     TileMask playable_mask() const;
 
     // Distinct legal targets for tile t (equivalent arms are de-duplicated).
     void targets(int t, std::vector<int8_t>& out) const;
+    // The same list into a fixed array (room for 5); returns how many. No allocation: the search's move generator.
+    int targets(int t, int8_t* out) const;
     bool is_legal(int t, int target) const;
 
     void play(int t, int target);

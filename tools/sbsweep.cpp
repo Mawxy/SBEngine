@@ -12,7 +12,11 @@
 // --param      jockey_value (chips credited for going out), win_value, bid_calibration, or
 //              equity (1 = play and bid by game equity from the match equity table, 0 = chips;
 //              e.g. --param equity --values 0,1 --baseline 0 tests equity against chips), or
-//              open_on_parity (1 = open at 2 when the walk-away is even, 0 = always open at 1)
+//              open_on_parity (1 = open at 2 when the walk-away is even, 0 = always open at 1), or
+//              solve_tiles (solve first: the most tiles in play for a sampled deal to be solved
+//              outright before the deepening search; 0 = never, 27 = the default, 28 = leads and
+//              bids too; e.g. --param solve_tiles --values 27,28 --baseline 0), or
+//              bid_reuse (1 = later bids of an auction reuse the first one's searches, 0 = search again)
 // --bidding    calibrated (default): bids come from the search, so jockey_value affects them.
 //              learned: the trained bidding model, which ignores jockey_value in bidding.
 // --models     folder with eval.bin / bid.bin / info.bin; omit for the untrained engine
@@ -213,8 +217,12 @@ void set_param(SearchParams& p, const std::string& name, double x) {
     else if (name == "bid_calibration") p.bid_calibration = x;
     else if (name == "equity") p.equity = x != 0;
     else if (name == "open_on_parity") p.open_on_parity = x != 0;
+    else if (name == "solve_tiles") {  // 0: the deepening search alone, as before 2026-12-11
+        if (x <= 0) p.solve_first = 0;
+        else p.solve_first_tiles = static_cast<int>(x);
+    } else if (name == "bid_reuse") p.reuse_bid_search = x != 0;
     else {
-        std::fprintf(stderr, "unknown --param %s (use jockey_value, win_value, bid_calibration, equity or open_on_parity)\n", name.c_str());
+        std::fprintf(stderr, "unknown --param %s (use jockey_value, win_value, bid_calibration, equity, open_on_parity, solve_tiles or bid_reuse)\n", name.c_str());
         std::exit(1);
     }
 }
