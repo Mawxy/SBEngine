@@ -33,9 +33,12 @@ namespace sb {
 //   SB_SOLVE_TILES=<most tiles in play for an attempt>      (default 27: every position after the
 //                                                            lead; 28 also solves leads and bids)
 // are read once, the first time a search asks.
+//   SB_CHANCE=off                                           play decisions follow each sampled deal's
+//                                                            draw order, as before 2026-12-12
 struct SearchDefaults {
     double solve_first_factor = 4.0;
     int solve_first_tiles = 27;
+    bool play_chance_draws = true;
 };
 SearchDefaults& search_defaults();
 
@@ -97,9 +100,10 @@ struct SearchParams {
     // The determinizations average over those later draws instead.
     bool chance_draws = false;
     // The same for a player's own play decisions only (analyze_moves, and choose_action when it
-    // is a play): bids are searched as before, on each sample's draw order. Off by default; see
-    // the README for the test (sbsweep --param chance_draws).
-    bool play_chance_draws = false;
+    // is a play): bids are searched as before, on each sample's draw order. On by default since
+    // 2026-12-12: it won 54 to 55% of full games against the engine without it (README; sbsweep
+    // --param chance_draws). Such a search is not solved first: solve first plays one draw order out.
+    bool play_chance_draws = search_defaults().play_chance_draws;
     int chance_max = 6;
     bool chance_taper = true;  // false: chance_max tiles at every chance draw (exact expectimax when it covers them all)
     uint64_t seed = 1;

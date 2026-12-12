@@ -44,20 +44,27 @@ The search takes after Stockfish, adapted for hidden tiles. Stockfish searches o
 **Known limitation:** inside one sample the search knows the opponent's tiles and the draw order (strategy fusion). Averaging over samples and the information-set network reduce this but don't remove it.
 
 ### Draws the search cannot foresee (2026-12-12)
-`SearchParams::play_chance_draws` takes the draw order away from the search in play decisions: a draw is a random pick from the tiles left in the boneyard and the search averages over them (up to 6 at the first draw on a line, then 3, then 2), as the all-tiles-visible read already did. The opponent's tiles are still visible inside a sample. It is off by default.
+In play decisions the search no longer knows the order of the boneyard. A draw is a random pick from the tiles left in it and the search averages over them (up to 6 at the first draw on a line, then 3, then 2), as the all-tiles-visible read already did. Before, each sampled deal came with a draw order and the search planned around tiles nobody could know were coming. The opponent's tiles are still visible inside a sample, and the searches behind a bid still follow the sampled order.
 
-Full games against the engine without it, trained models, learned bidding, same deals with seats swapped:
+Full games against the engine that follows the sampled order, trained models, learned bidding, same deals with seats swapped:
 
 | engine | search | setting | games | win % | 95% range |
 |---|---|---|---|---|---|
 | chips | 12 x 4000 | random draws in play | 8,082 | 54.5 | 53.5 to 55.4 |
+| chips | 16 x 20000 | random draws in play | 1,942 | 55.2 | 53.2 to 57.2 |
 | equity | 12 x 4000 | random draws in play | 3,148 | 52.7 | 51.1 to 54.2 |
+| equity | 16 x 20000 | random draws in play | 1,580 | 54.2 | 52.0 to 56.3 |
 | equity | 12 x 4000 | in play and in the searches behind a bid | 3,148 | 52.0 | 50.4 to 53.5 |
+| chips | 12 x 4000 | control: sampled order, 5 times the nodes | 4,830 | 49.7 | 48.4 to 50.9 |
 
-It costs time: averaging over draws rules out solve first, and a play decision at 32 x 20000 takes 201 ms instead of 44 by chips and 238 instead of 69 by equity (a hand 2.55 s instead of 1.10, and 3.26 s instead of 1.61; before the speed work a hand took 3.50 and 4.69 s). `sbsweep --param chance_draws` (also `chance_width`, `chance_full`) tests it; `sbbench --chance 1` times it.
+The gain is from what is searched, not from searching more: five times the nodes on the sampled order won nothing. Doing it in the bid searches as well was no better than in play alone, and the bid calibrations were fitted to the search as it is, so bids are unchanged.
+
+It costs time. Averaging over draws rules out solve first (which plays one draw order out), and a play decision at 32 x 20000 takes about 200 ms instead of 44 by chips and 240 instead of 69 by equity; a hand takes 2.55 s and 3.26 s, still less than the 3.50 and 4.69 s it took before the speed work below.
+
+On by default (`SearchParams::play_chance_draws`); `SB_CHANCE=off` in the environment restores the sampled order for every program. `sbsweep --param chance_draws` tests it (also `chance_width` and `chance_full` for how many tiles are tried), `sbbench --chance 0|1` times it. Not yet tested: 64 x 20000, other widths, and the information-set blend weight, which was tuned on the old values. The match equity table was also built from games played the old way.
 
 ### Speed (2026-12-11)
-Measured with `sbbench` on a Ryzen 7 3800XT, one thread, trained models, 32 samples x 20000 nodes, processor time (the machine was busy, so wall time would mislead).
+Measured with `sbbench` on a Ryzen 7 3800XT, one thread, trained models, 32 samples x 20000 nodes, processor time (the machine was busy, so wall time would mislead). The whole-game and play rows are with `SB_CHANCE=off`: with random draws (the default since 2026-12-12) play decisions are not solved first, and the bid rows are what still applies.
 
 | | before | after | |
 |---|---|---|---|
@@ -74,7 +81,7 @@ What changed:
 - **Solve first.** Before the deepening search, each sampled deal gets one attempt at being played out to the end of the hand, capped at 4 times the node budget. The solver is a separate search built for that job: null-window search after the first move, narrow windows at the root, history ordering, and by chips a table that does not key on the pools (each entry records which pools it holds for), so the same tiles reached with other scores on the way count as the same position. After the lead the average decision costs about what it did (7,400 nodes per sample against 7,300) and 97% of the sampled deals are now exact instead of 82%; a full 28-tile deal takes it a median of about 60,000 nodes by equity and 30,000 by chips. When it finishes, the values are exact; when it does not, the deepening search runs exactly as it would have. On 2,600 decisions in each mode the two agreed on every deal both finished.
 - **Bids searched once per auction.** What a hand is worth with and without the lead does not change as the bids go up, so later bid decisions in the same auction reuse the first one's searches (`SearchParams::reuse_bid_search`).
 
-Solve first is on for every position after the lead. It is off for the 28-tile positions (bids and the lead) because `bid_calibration` and the post-search calibration were fitted to what the deepening search returns there; `SB_SOLVE_TILES=28` turns it on for those too, and `sbsweep --param solve_tiles` tests either against the old search in full games. `SB_SOLVE=<n>` sets the cap as a multiple of the node budget, `SB_SOLVE=off` restores the old search everywhere.
+Solve first is on for every position after the lead when play follows the sampled draw order (`SB_CHANCE=off`). It is off for the 28-tile positions (bids and the lead) because `bid_calibration` and the post-search calibration were fitted to what the deepening search returns there; `SB_SOLVE_TILES=28` turns it on for those too, and `sbsweep --param solve_tiles` tests either against the old search in full games. `SB_SOLVE=<n>` sets the cap as a multiple of the node budget, `SB_SOLVE=off` restores the old search everywhere.
 
 **Strength is unchanged, as far as an hour of games can tell.** Full games by chips against the old search, 12 samples x 4000 nodes, trained models, same deals with seats swapped:
 

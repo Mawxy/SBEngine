@@ -1548,7 +1548,78 @@ static void test_bid_reuse() {
     }
 }
 
+// Play decisions treat draws as random by default (play_chance_draws): the switch is the same
+// search as chance_draws for analyze_moves, it changes values only where a draw can still
+// happen with more than one tile to draw, and it leaves bids alone.
+static void test_play_chance_draws() {
+    std::mt19937_64 rng(1212);
+    SearchParams on;
+    CHECK(on.play_chance_draws);
+    on.determinizations = 6;
+    on.nodes_per_det = 1500;
+    on.bid_model = nullptr;
+    SearchParams off = on, both = on;
+    off.play_chance_draws = false;
+    both.chance_draws = true;
+    both.play_chance_draws = false;
+    int differ = 0, with_draws = 0, bids_same = 0;
+    for (int k = 0, tries = 0; k < 60 && tries < 5000; ++tries) {
+        Game g;
+        g.new_game(rng);
+        g.force_leader(int(rng() % 2));
+        View v[2] = {View(0), View(1)};
+        for (int q = 0; q < 2; ++q) {
+            v[q].new_game();
+            v[q].start_hand(g.hand(q), g.to_move());
+        }
+        const int plies = 2 + int(rng() % 14);
+        for (int i = 0; i < plies && g.phase() == Phase::Play; ++i) {
+            const auto acts = g.legal_actions();
+            const Action a = acts[rng() % acts.size()];
+            const int w = g.to_move();
+            Game c = g;
+            c.apply(a);
+            if (c.phase() != Phase::Play) break;
+            g = c;
+            for (int q = 0; q < 2; ++q) v[q].observe(w, a, (q == w && a.kind == Action::Draw) ? g.last_drawn() : -1);
+        }
+        if (g.phase() != Phase::Play || g.legal_actions().size() < 2) continue;
+        ++k;
+        const View& me = v[g.to_move()];
+        on.seed = off.seed = both.seed = 40 + k;
+        const auto a = analyze_moves(me, on), b = analyze_moves(me, both), c = analyze_moves(me, off);
+        CHECK_EQ(a.size(), b.size());
+        bool same_ab = true, same_ac = true;
+        for (size_t i = 0; i < a.size(); ++i) {
+            same_ab = same_ab && a[i].action == b[i].action && a[i].ev == b[i].ev;
+            same_ac = same_ac && a[i].action == c[i].action && a[i].ev == c[i].ev;
+        }
+        CHECK(same_ab);
+        if (g.boneyard_size() <= 1) CHECK(same_ac);  // nothing left to be random about
+        else ++with_draws, differ += !same_ac;
+    }
+    CHECK(with_draws >= 30);
+    CHECK(differ * 2 >= with_draws);  // it is a different search wherever draws are still to come
+    for (int k = 0; k < 6; ++k) {  // bids: unchanged by the play switch
+        std::array<int8_t, kNumTiles> order;
+        std::iota(order.begin(), order.end(), int8_t{0});
+        portable_shuffle(order.data(), kNumTiles, rng);
+        Game g;
+        g.set_jockey(0);
+        g.deal(order);
+        View v(1);
+        v.new_game();
+        v.set_jockey(0);
+        v.start_hand(g.hand(1), -1);
+        on.seed = off.seed = 70 + k;
+        on.reuse_bid_search = off.reuse_bid_search = false;
+        bids_same += analyze_bid(v, on).raw_lead_value == analyze_bid(v, off).raw_lead_value;
+    }
+    CHECK_EQ(bids_same, 6);
+}
+
 int main() {
+    test_play_chance_draws();
     test_fast_paths();
     test_nn_same_bits();
     test_solve_first();

@@ -63,6 +63,10 @@ SearchDefaults& search_defaults() {
             if (v == "off" || v == "0") x.solve_first_factor = 0;
             else if (const double k = std::atof(s); k > 0) x.solve_first_factor = k;
         }
+        if (const char* s = std::getenv("SB_CHANCE")) {
+            const std::string v = s;
+            x.play_chance_draws = !(v == "off" || v == "0");
+        }
         if (const char* s = std::getenv("SB_SOLVE_TILES"))
             if (const int t = std::atoi(s); t > 0) x.solve_first_tiles = std::min(t, kNumTiles);
         return x;
