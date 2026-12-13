@@ -1223,7 +1223,8 @@ static void test_session_equity() {
     CHECK(has(s.command("equity"), "\"equity\":false"));
     CHECK(has(s.command("equity sometimes"), "\"ok\":false"));
     // No networks are loaded in the tests: this is Flightline N-.
-    CHECK(has(s.command("id"), "\"name\":\"Flightline N-\",\"version\":\"3.0\",\"full\":\"Flightline N- v3.0\""));
+    const std::string ver = kEngineVersion;  // the number itself is VERSIONS.md's business
+    CHECK(has(s.command("id"), "\"name\":\"Flightline N-\",\"version\":\"" + ver + "\",\"full\":\"Flightline N- v" + ver + "\""));
     CHECK(engine_name(false) == "Flightline N-" && engine_name(true) == "Flightline N- (equity)");
     CHECK(has(s.command("arena 7"), "\"ok\":true"));
     CHECK(has(s.command("analyze 2 200 1"), "\"unit\":\"chips\""));
