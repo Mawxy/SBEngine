@@ -63,7 +63,7 @@ namespace sb {
 //   Flightline N-   no trained networks (classic evaluation, calibrated bidding)
 //   Flightline N    the trained networks (NNUE evaluation, learned bidding, info-set network), by chips
 //   Flightline N+   the trained networks, by game equity
-constexpr const char* kEngineVersion = "1.0";
+constexpr const char* kEngineVersion = "3.0";  // VERSIONS.md says what each version is
 std::string engine_name(bool equity);  // "Flightline N+", from the loaded models and the equity setting
 
 std::string tile_code(int t);  // "64"
