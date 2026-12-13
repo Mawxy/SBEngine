@@ -12,6 +12,20 @@ int Layout::count() const {
     return s;
 }
 
+int Layout::count_after(int t, int target) const {
+    if (target == kTargetLead) return tile_pips(t);  // a double counts both pips, a single both ends
+    const auto val = [](ArmEnd e) { return e.dbl ? 2 * e.pip : e.pip; };
+    if (target == kTargetSpinner) {
+        int s = tile_other(t, spinner_pip_);
+        for (int i = 0; i < n_arms_; ++i) s += val(arms_[i]);
+        if (n_arms_ + 1 < 2) s += 2 * spinner_pip_;
+        return s;
+    }
+    const int v = arms_[target].pip;
+    if (is_double(t) && !has_spinner()) return val(arms_[1 - target]) + 2 * v;  // becomes the spinner, one arm so far
+    return count() - val(arms_[target]) + (is_double(t) ? 2 * v : tile_other(t, v));
+}
+
 TileMask Layout::playable_mask() const {
     if (!started_) return kAllTiles;
     TileMask m = 0;
@@ -21,17 +35,25 @@ TileMask Layout::playable_mask() const {
 }
 
 void Layout::targets(int t, std::vector<int8_t>& out) const {
+    int8_t tg[5];
+    const int n = targets(t, tg);
+    out.insert(out.end(), tg, tg + n);
+}
+
+int Layout::targets(int t, int8_t* out) const {
+    int n = 0;
     if (!started_) {
-        out.push_back(kTargetLead);
-        return;
+        out[n++] = kTargetLead;
+        return n;
     }
     for (int i = 0; i < n_arms_; ++i) {
         if (!tile_has(t, arms_[i].pip)) continue;
         bool dup = false;
         for (int j = 0; j < i; ++j) dup |= (arms_[j] == arms_[i]);
-        if (!dup) out.push_back(static_cast<int8_t>(i));
+        if (!dup) out[n++] = static_cast<int8_t>(i);
     }
-    if (spinner_open() && tile_has(t, spinner_pip_)) out.push_back(kTargetSpinner);
+    if (spinner_open() && tile_has(t, spinner_pip_)) out[n++] = kTargetSpinner;
+    return n;
 }
 
 bool Layout::is_legal(int t, int target) const {

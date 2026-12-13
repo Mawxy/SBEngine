@@ -6,6 +6,7 @@
 #include <thread>
 #endif
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include "fail.h"
@@ -18,6 +19,9 @@ namespace {
 constexpr int kInf = 100'000'000;
 constexpr int kMaxPly = 128;
 constexpr int8_t kSolvedDepth = 127;
+// Solve first is not tried when the caller caps the depth below this (a depth in plays that no
+// hand can outlast: 28 tiles), since a capped search is not asking for the end of the hand.
+constexpr int kSolveDepth = 40;
 
 uint64_t mix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ull;
@@ -28,9 +32,7 @@ uint64_t mix64(uint64_t x) {
 
 // Points a play would score (0 if the count is not a multiple of 5).
 int play_points(const Layout& layout, const Action& m) {
-    Layout l = layout;
-    l.play(m.tile, m.target);
-    const int c = l.count();
+    const int c = layout.count_after(m.tile, m.target);
     return (c > 0 && c % 5 == 0) ? c : 0;
 }
 
@@ -53,12 +55,74 @@ int tt_target_index(const Layout& l, int code) {
 
 }  // namespace
 
-Searcher::Searcher(const SearchParams& p, int tt_bits)
-    : p_(p), tt_(size_t{1} << tt_bits), tt_mask_((uint64_t{1} << tt_bits) - 1), move_stack_(kMaxPly) {
-    for (auto& v : move_stack_) v.reserve(32);
+SearchDefaults& search_defaults() {
+    static SearchDefaults d = [] {
+        SearchDefaults x;
+        if (const char* s = std::getenv("SB_SOLVE")) {
+            const std::string v = s;
+            if (v == "off" || v == "0") x.solve_first_factor = 0;
+            else if (const double k = std::atof(s); k > 0) x.solve_first_factor = k;
+        }
+        if (const char* s = std::getenv("SB_CHANCE")) {
+            const std::string v = s;
+            x.play_chance_draws = !(v == "off" || v == "0");
+        }
+        if (const char* s = std::getenv("SB_SOLVE_TILES"))
+            if (const int t = std::atoi(s); t > 0) x.solve_first_tiles = std::min(t, kNumTiles);
+        return x;
+    }();
+    return d;
 }
 
-uint64_t Searcher::hash(const Game& g) const {
+// Table memory is kept and handed from one Searcher to the next instead of being allocated and
+// cleared for each (8 MB a time, several times per decision: for a late position that cost more
+// than the search). A block is never cleared. Every Searcher has its own tag, mixed into each key
+// it stores, so whatever an earlier Searcher left behind can never match: to the search the
+// block is empty, exactly as a new one was.
+namespace {
+constexpr int kHintBits = 16;
+struct TableBlock {
+    int bits;
+    void* mem;
+};
+std::atomic_flag g_blocks_lock = ATOMIC_FLAG_INIT;
+std::vector<TableBlock>& free_blocks() {
+    static std::vector<TableBlock>* v = new std::vector<TableBlock>;  // never destroyed: searchers may outlive statics
+    return *v;
+}
+std::atomic<uint64_t> g_searchers{0};
+}  // namespace
+
+Searcher::Searcher(const SearchParams& p, int tt_bits)
+    : p_(p), tt_bits_(tt_bits), tt_mask_((uint64_t{1} << tt_bits) - 1), move_stack_(kMaxPly) {
+    void* mem = nullptr;
+    while (g_blocks_lock.test_and_set(std::memory_order_acquire)) {
+    }
+    std::vector<TableBlock>& v = free_blocks();
+    for (size_t i = 0; i < v.size(); ++i)
+        if (v[i].bits == tt_bits) {
+            mem = v[i].mem;
+            v[i] = v.back();
+            v.pop_back();
+            break;
+        }
+    g_blocks_lock.clear(std::memory_order_release);
+    const size_t tt_bytes = sizeof(TTEntry) << tt_bits;
+    if (!mem) mem = std::calloc(1, tt_bytes + (sizeof(uint64_t) << kHintBits));
+    if (!mem) fail("out of memory for the search table");
+    tt_ = static_cast<TTEntry*>(mem);
+    hint_ = reinterpret_cast<uint64_t*>(static_cast<char*>(mem) + tt_bytes);
+    tag_ = mix64(0x7AB1E5ull + 0x9E3779B97F4A7C15ull * ++g_searchers) | 1;  // never 0: an untouched entry's key
+}
+
+Searcher::~Searcher() {
+    while (g_blocks_lock.test_and_set(std::memory_order_acquire)) {
+    }
+    free_blocks().push_back({tt_bits_, tt_});
+    g_blocks_lock.clear(std::memory_order_release);
+}
+
+uint64_t Searcher::hash_with(const Game& g, uint64_t salt, bool pools) const {
     const Layout& l = g.layout();
     int arms[4];
     const int n = l.arm_count();
@@ -69,14 +133,14 @@ uint64_t Searcher::hash(const Game& g) const {
     for (int i = 0; i < n; ++i) canon |= static_cast<uint64_t>(arms[i]) << (4 * i);
     uint64_t k2 = canon | static_cast<uint64_t>(l.spinner_pip() + 1) << 16 | static_cast<uint64_t>(n) << 20 |
                   static_cast<uint64_t>(l.empty()) << 23 | static_cast<uint64_t>(g.to_move()) << 24 |
-                  static_cast<uint64_t>(g.bone_pos()) << 25 | static_cast<uint64_t>(g.pool(0)) << 32 |
-                  static_cast<uint64_t>(g.pool(1)) << 40;
+                  static_cast<uint64_t>(g.bone_pos()) << 25;
+    if (pools) k2 |= static_cast<uint64_t>(g.pool(0)) << 32 | static_cast<uint64_t>(g.pool(1)) << 40;
     const uint64_t k1 = static_cast<uint64_t>(g.hand(0)) | static_cast<uint64_t>(g.hand(1)) << 32;
     // With a fixed draw order, the hands and the draw count pin down what is left in the
     // boneyard. With chance draws they don't (different tiles can be drawn and played), so
     // the boneyard's contents go into the key.
-    if (p_.chance_draws) return mix64(k1 ^ mix64(k2 ^ salt_ ^ mix64(static_cast<uint64_t>(g.boneyard_mask()) + 0x51)));
-    return mix64(k1 ^ mix64(k2 ^ salt_));
+    if (p_.chance_draws) return mix64(k1 ^ mix64(k2 ^ salt ^ mix64(static_cast<uint64_t>(g.boneyard_mask()) + 0x51)));
+    return mix64(k1 ^ mix64(k2 ^ salt));
 }
 
 namespace {
@@ -116,10 +180,10 @@ int Searcher::terminal(const Game& c, int p) const {
     return 0;
 }
 
-void Searcher::order(const Game& g, std::vector<Action>& moves, int tt_tile, int tt_target) const {
-    if (moves.size() < 2) return;
+void Searcher::order(const Game& g, Action* moves, int count, int tt_tile, int tt_target) const {
+    if (count < 2) return;
     int keys[64];
-    const int n = static_cast<int>(std::min<size_t>(moves.size(), 64));
+    const int n = std::min(count, 64);
     for (int i = 0; i < n; ++i) {
         const Action& m = moves[i];
         int k = 0;
@@ -169,9 +233,10 @@ int Searcher::negamax(const Game& g, int depth, int alpha, int beta, int ply) {
     }
 
     const uint64_t key = hash(g);
+    const uint64_t tag = key ^ tag_;
     TTEntry& e = tt_[key & tt_mask_];
     int tt_tile = -1, tt_target = -1;
-    if (e.key == key) {
+    if (e.key == tag) {
         tt_tile = e.tile;
         tt_target = tt_target_index(g.layout(), e.target);
         if (e.depth >= depth) {
@@ -183,16 +248,16 @@ int Searcher::negamax(const Game& g, int depth, int alpha, int beta, int ply) {
         }
     }
 
-    std::vector<Action>& moves = move_stack_[ply];
-    g.legal_actions(moves);
-    if (p_.chance_draws && moves.size() == 1 && moves[0].kind == Action::Draw && g.boneyard_size() > 1 && chance_width() > 1) {
+    Action* const moves = move_stack_[ply].data();
+    const int n_moves = g.play_moves(moves);
+    if (p_.chance_draws && n_moves == 1 && moves[0].kind == Action::Draw && g.boneyard_size() > 1 && chance_width() > 1) {
         const bool saved = hit_horizon_;
         hit_horizon_ = false;
         const int v = chance_value(g, depth, ply);
         if (stop_) return 0;
         const bool horizon = hit_horizon_;
         hit_horizon_ = saved || horizon;
-        e.key = key;
+        e.key = tag;
         e.value = v;
         e.depth = horizon ? static_cast<int8_t>(std::min(depth, 126)) : kSolvedDepth;
         e.bound = 1;
@@ -200,14 +265,15 @@ int Searcher::negamax(const Game& g, int depth, int alpha, int beta, int ply) {
         e.target = -1;
         return v;
     }
-    order(g, moves, tt_tile, tt_target);
+    order(g, moves, n_moves, tt_tile, tt_target);
 
     const bool saved_horizon = hit_horizon_;
     hit_horizon_ = false;
     const int alpha0 = alpha;
     int best = -kInf;
     int8_t bt = -1, btg = -1;
-    for (const Action& m : moves) {
+    for (int mi = 0; mi < n_moves; ++mi) {
+        const Action& m = moves[mi];
         Game c = g;
         c.apply(m);
         const int v = child_value(g, c, m, depth, alpha, beta, ply);
@@ -223,7 +289,7 @@ int Searcher::negamax(const Game& g, int depth, int alpha, int beta, int ply) {
     const bool horizon = hit_horizon_;
     hit_horizon_ = saved_horizon || horizon;
 
-    e.key = key;
+    e.key = tag;
     e.value = best;
     e.depth = horizon ? static_cast<int8_t>(std::min(depth, 126)) : kSolvedDepth;
     e.bound = best <= alpha0 ? 3 : (best >= beta ? 2 : 1);
@@ -263,14 +329,259 @@ int Searcher::chance_value(const Game& g, int depth, int ply) {
     return static_cast<int>(sum / k);
 }
 
+// ---------------------------------------------------------------- exact solver
+//
+// The hand searched to its end: no depth, no evaluation. Used by solve first (root_values).
+//
+// By chips the value of a position is the chips still to be won in this hand, and the pools
+// matter only if somebody can run out before the hand ends. Most of the time nobody can, and
+// the same tiles played in another order (other scores on the way, other pools now) lead to
+// the same value. So the pools are not in this table's key. Instead every entry carries, for
+// each side, the pools it is good for:
+//   at least n chips   nobody ran out anywhere below, and the most that side paid on any line
+//                      searched was n - 1: with n chips or more the search below is the same
+//                      search, move for move
+//   exactly n chips    that side ran out on some line below, so the result is this pool's alone
+// By equity the value is the chance of winning the game where the hand ends, which depends on
+// the pools everywhere, so there the pools stay in the key and every entry is good as it is.
+//
+// Three things keep the search small (each measured on sampled deals, 2026-12-11):
+//   - only the first move at a position is searched with the full window; the others only have to
+//     show they do not beat it, and one that does is searched again
+//   - at the root every move needs its exact value (they are averaged over the deals), but the
+//     moves usually land close together: each after the first starts with a window of one chip
+//     (one equity point) either side of the best so far, widened if it misses
+//   - moves that refuted a line before are tried earlier (history), and by equity a position
+//     remembers the best move it had at other pools (hint_), where the table itself cannot help
+namespace {
+constexpr uint64_t kHintMask = (uint64_t{1} << kHintBits) - 1;  // hint_: the low bits pick the slot, the rest check it
+constexpr int kRootWindow = 100;   // half-width of a root move's first window: 1 chip, or 1 equity point
+constexpr int kHistoryWeight = 4;  // ordering: this much per earlier refutation, on top of points * 100 + pips
+constexpr int kHistoryCap = 4000;
+// Where a play goes, as a small code: the end it covers (14 kinds), the spinner slot, or the lead.
+int place_code(const Layout& l, int target) {
+    if (target >= 0 && target < 4) return l.arm(target).pip * 2 + (l.arm(target).dbl ? 1 : 0);
+    return target == kTargetSpinner ? 14 : 15;
+}
+// One side's pool condition in a byte: 0x80 | pool for "exactly", else the least pool.
+constexpr int kNeedExact = 0x80;
+uint8_t need_byte(int lo, bool exact, int pool) {
+    if (exact) return static_cast<uint8_t>(kNeedExact | std::min(pool, 127));  // a pool over 127 can never match: never reused
+    return lo > 127 ? static_cast<uint8_t>(kNeedExact | 127) : static_cast<uint8_t>(lo);
+}
+bool need_ok(uint8_t b, int pool) { return (b & kNeedExact) ? pool == (b & 0x7f) && pool < 127 : pool >= b; }
+}  // namespace
+
+// A solve entry in the table's 16 bytes: depth and bound hold the two pool conditions, tile
+// holds the bound (2 bits) and the best move's tile + 1, target the best move's end code.
+struct Searcher::SolveEntry {
+    static uint8_t need(const TTEntry& e, int side) { return static_cast<uint8_t>(side == 0 ? e.depth : e.bound); }
+    static int bound(const TTEntry& e) { return e.tile & 3; }
+    static int tile(const TTEntry& e) { return (e.tile >> 2) - 1; }
+    static void set(TTEntry& e, uint64_t key, int value, int bound, int tile, int8_t target, uint8_t need0, uint8_t need1) {
+        e.key = key;
+        e.value = value;
+        e.depth = static_cast<int8_t>(need0);
+        e.bound = static_cast<int8_t>(need1);
+        e.tile = static_cast<int8_t>(bound | (tile + 1) << 2);
+        e.target = target;
+    }
+};
+
+int Searcher::solve_child(const Game& g, const Game& c, const Action& m, int alpha, int beta, int ply) {
+    const int p = g.to_move(), o = 1 - p;
+    const int paid_p = g.pool(p) - c.pool(p), paid_o = g.pool(o) - c.pool(o);
+    const int gain = p_.equity ? 0 : 100 * (paid_o - paid_p);
+    if (c.phase() != Phase::Play) {
+        // The hand is over. Whoever paid must have had more than it paid, unless paying ended the game.
+        need_lo_[p] = paid_p + 1, need_lo_[o] = paid_o + 1;
+        need_ex_[0] = need_ex_[1] = false;
+        if (c.phase() == Phase::GameOver) need_ex_[c.pool(0) == 0 ? 0 : 1] = true;
+        return gain + terminal(c, p);
+    }
+    const int v = c.to_move() == p ? gain + solve(c, alpha - gain, beta - gain, ply + 1)
+                                   : gain - solve(c, gain - beta, gain - alpha, ply + 1);
+    need_lo_[p] += paid_p, need_lo_[o] += paid_o;  // the child's conditions, in this position's pools
+    return v;
+}
+
+int Searcher::solve(const Game& g, int alpha, int beta, int ply) {
+    ++nodes_;
+    if (nodes_ > hard_limit_) {
+        stop_ = true;
+        return 0;
+    }
+    if (ply > max_ply_) max_ply_ = ply;
+    if (ply >= kMaxPly - 1) {  // no legal hand is this long
+        hit_horizon_ = true;
+        stop_ = true;
+        return 0;
+    }
+    Action* const moves = move_stack_[ply].data();
+    const int n_moves = g.play_moves(moves);
+    if (n_moves == 1) {  // forced (a draw, a pass, the only play): straight through, no table traffic
+        Game c = g;
+        c.apply(moves[0]);
+        return solve_child(g, c, moves[0], alpha, beta, ply);
+    }
+
+    const uint64_t key = solve_hash(g);
+    const uint64_t tag = key ^ tag_;
+    TTEntry& e = tt_[key & tt_mask_];
+    int tt_tile = -1, tt_target = -1;
+    if (e.key == tag) {
+        tt_tile = SolveEntry::tile(e);  // a move for ordering whatever the pools
+        tt_target = tt_target_index(g.layout(), e.target);
+        const uint8_t n0 = SolveEntry::need(e, 0), n1 = SolveEntry::need(e, 1);
+        if (need_ok(n0, g.pool(0)) && need_ok(n1, g.pool(1))) {
+            const int bound = SolveEntry::bound(e);
+            if (bound == 1 || (bound == 2 && e.value >= beta) || (bound == 3 && e.value <= alpha)) {
+                need_lo_[0] = n0 & 0x7f, need_lo_[1] = n1 & 0x7f;
+                need_ex_[0] = (n0 & kNeedExact) != 0, need_ex_[1] = (n1 & kNeedExact) != 0;
+                return e.value;
+            }
+        }
+    }
+    const int side = g.to_move();
+    uint64_t hkey = 0;
+    if (p_.equity) {  // the same position at other pools: its best move, to try first
+        hkey = hash_with(g, solve_salt_, false);
+        const uint64_t h = hint_[hkey & kHintMask];
+        if (tt_tile < 0 && ((h ^ hkey ^ tag_) & ~kHintMask) == 0) {
+            tt_tile = static_cast<int>(h >> 8 & 0xff) - 1;
+            tt_target = tt_target_index(g.layout(), static_cast<int>(h & 0xff));
+        }
+    }
+    {
+        int keys[64];
+        const int n = std::min(n_moves, 64);
+        for (int i = 0; i < n; ++i) {
+            const Action& m = moves[i];  // all plays: a draw or a pass is always the only move
+            int k = play_points(g.layout(), m) * 100 + tile_pips(m.tile);
+            if (m.tile == tt_tile && m.target == tt_target) k += 100'000'000;
+            k += std::min(hist_[side][m.tile][place_code(g.layout(), m.target)], kHistoryCap) * kHistoryWeight;
+            keys[i] = k;
+        }
+        for (int i = 1; i < n; ++i) {
+            const Action m = moves[i];
+            const int k = keys[i];
+            int j = i - 1;
+            while (j >= 0 && keys[j] < k) {
+                moves[j + 1] = moves[j];
+                keys[j + 1] = keys[j];
+                --j;
+            }
+            moves[j + 1] = m;
+            keys[j + 1] = k;
+        }
+    }
+
+    const int alpha0 = alpha;
+    int best = -kInf;
+    int bt = -1;
+    int8_t btg = -1;
+    int lo[2] = {1, 1};
+    bool ex[2] = {false, false};
+    for (int mi = 0; mi < n_moves; ++mi) {
+        const Action& m = moves[mi];
+        Game c = g;
+        c.apply(m);
+        int v;
+        if (mi > 0 && beta - alpha > 1) {
+            // Later moves only have to show they do not beat the best so far; one that does is searched again in full.
+            v = solve_child(g, c, m, alpha, alpha + 1, ply);
+            if (stop_) return 0;
+            lo[0] = std::max(lo[0], need_lo_[0]), lo[1] = std::max(lo[1], need_lo_[1]);
+            ex[0] |= need_ex_[0], ex[1] |= need_ex_[1];
+            if (v > alpha && v < beta) v = solve_child(g, c, m, v - 1, beta, ply);
+        } else {
+            v = solve_child(g, c, m, alpha, beta, ply);
+        }
+        if (stop_) return 0;
+        lo[0] = std::max(lo[0], need_lo_[0]), lo[1] = std::max(lo[1], need_lo_[1]);
+        ex[0] |= need_ex_[0], ex[1] |= need_ex_[1];
+        if (v > best) {
+            best = v;
+            bt = m.tile;
+            btg = m.target;
+        }
+        if (v > alpha) alpha = v;
+        if (alpha >= beta) {
+            ++hist_[side][m.tile][place_code(g.layout(), m.target)];
+            break;
+        }
+    }
+    need_lo_[0] = lo[0], need_lo_[1] = lo[1];
+    need_ex_[0] = ex[0], need_ex_[1] = ex[1];
+    if (hkey && best > alpha0)
+        hint_[hkey & kHintMask] = ((hkey ^ tag_) & ~kHintMask) | static_cast<uint64_t>(bt + 1) << 8 |
+                                  static_cast<uint8_t>(tt_target_code(g.layout(), btg));
+    SolveEntry::set(e, tag, best, best <= alpha0 ? 3 : (best >= beta ? 2 : 1), bt, tt_target_code(g.layout(), btg),
+                    need_byte(lo[0], ex[0], g.pool(0)), need_byte(lo[1], ex[1], g.pool(1)));
+    return best;
+}
+
+void Searcher::solve_root(const Game& g, const std::vector<Action>& acts, std::vector<int>& values) {
+    std::fill_n(&hist_[0][0][0], 2 * kNumTiles * 16, 0);
+    for (size_t i = 0; i < acts.size() && !stop_; ++i) {
+        Game c = g;
+        c.apply(acts[i]);
+        if (i == 0) {
+            values[i] = solve_child(g, c, acts[i], -kInf, kInf, 0);
+            continue;
+        }
+        // The other moves usually land near the best so far: a narrow window around it, widened on a miss.
+        const int guess = *std::max_element(values.begin(), values.begin() + i);
+        int lo = guess - kRootWindow, hi = guess + kRootWindow, w = kRootWindow;
+        for (;;) {
+            const int v = solve_child(g, c, acts[i], lo, hi, 0);
+            if (stop_) break;
+            if (v > lo && v < hi) {
+                values[i] = v;
+                break;
+            }
+            w *= 4;
+            if (v <= lo) hi = v + 1, lo = w > 400000 ? -kInf : v - w;
+            else lo = v - 1, hi = w > 400000 ? kInf : v + w;
+        }
+    }
+}
+
 void Searcher::root_values(const Game& g, const std::vector<Action>& acts, std::vector<int>& values) {
     salt_ = mix64(salt_ + 1);  // fresh TT generation for every position/determinization
     nodes_ = 0;
     stop_ = false;
     last_depth_ = 0;
     last_exact_ = false;
+    solved_ = false;
     values.assign(acts.size(), 0);
     std::vector<int> cur(acts.size());
+
+    // Solve first (see SearchParams::solve_first): one pass at a depth no hand can outlast.
+    const int64_t cap = p_.solve_first >= 0
+                            ? p_.solve_first
+                            : static_cast<int64_t>(search_defaults().solve_first_factor * static_cast<double>(p_.nodes_per_det));
+    const int max_tiles = p_.solve_first_tiles >= 0 ? p_.solve_first_tiles : search_defaults().solve_first_tiles;
+    if (cap > 0 && !p_.chance_draws && !p_.leaf_hook && p_.max_depth >= kSolveDepth &&
+        tile_count(g.hand(0)) + tile_count(g.hand(1)) + g.boneyard_size() <= max_tiles) {
+        solve_salt_ = mix64(salt_ ^ 0x501FEull);  // its own table generation: nothing it stores is seen by the search below
+        hard_limit_ = cap;
+        hit_horizon_ = false;
+        max_ply_ = 0;
+        solve_root(g, acts, cur);
+        if (!stop_ && !hit_horizon_) {
+            values = cur;
+            last_depth_ = max_ply_ + 1;  // moves on the longest line searched
+            last_exact_ = true;
+            total_nodes_ += nodes_;
+            solved_ = true;
+            return;
+        }
+        total_nodes_ += nodes_;
+        wasted_nodes_ += nodes_;
+        nodes_ = 0;
+        stop_ = false;
+    }
 
     for (int d = 1; d <= p_.max_depth; ++d) {
         hard_limit_ = d == 1 ? 0 : 4 * p_.nodes_per_det;  // depth 1 always completes
@@ -352,19 +663,21 @@ int8_t Searcher::follow_line(Game c, int p, float* game, Game* end, std::vector<
         c.legal_actions(moves);
         Action pick = moves[0];
         if (moves.size() > 1) {
-            const uint64_t key = hash(c);
+            const uint64_t key = solved_ ? solve_hash(c) : hash(c);
             const TTEntry& e = tt_[key & tt_mask_];
             bool found = false;
-            const int tt_target = e.key == key ? tt_target_index(c.layout(), e.target) : -1;
-            if (e.key == key && e.tile >= 0)
+            const bool hit = e.key == (key ^ tag_);
+            const int tt_target = hit ? tt_target_index(c.layout(), e.target) : -1;
+            const int tt_tile = !hit ? -1 : solved_ ? SolveEntry::tile(e) : e.tile;
+            if (tt_tile >= 0)
                 for (const Action& m : moves)
-                    if (m.kind == Action::Play && m.tile == e.tile && m.target == tt_target) {
+                    if (m.kind == Action::Play && m.tile == tt_tile && m.target == tt_target) {
                         pick = m;
                         found = true;
                         break;
                     }
             if (!found) {  // past the horizon: greedy (score now, else shed the heaviest tile)
-                order(c, moves, -1, -1);
+                order(c, moves.data(), static_cast<int>(moves.size()), -1, -1);
                 pick = moves[0];
             }
         }
@@ -436,8 +749,10 @@ std::mt19937_64 det_rng(const SearchParams& p, int d) { return std::mt19937_64(m
 
 }  // namespace
 
-std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p, SearchStats* stats) {
+std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p_in, SearchStats* stats) {
     if (v.phase() != Phase::Play || v.to_move() != v.me()) fail("analyze_moves: not my move");
+    SearchParams p = p_in;
+    if (p.play_chance_draws) p.chance_draws = true;
     const std::vector<Action> root = v.legal_actions();
     const size_t n = root.size();
     const int D = p.determinizations;
@@ -499,39 +814,113 @@ std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p, Search
 }
 
 namespace {
-// Equity points the post is actually worth, given the search's raw estimate, at a smaller pool
-// of m chips. Knots from `sbcheck post`; straight lines between them.
-double post_calibration(int m, double raw) {
+// Equity points the post is actually worth, given the search's raw estimate, at pools of lo (the
+// smaller) and hi chips. Knots by the smaller pool from `sbcheck post`; straight lines between them.
+// The constant a is what every hand gets on top of the slope. It was measured at level pools and is
+// scaled by lo / hi: when the pools are far apart the post moves the game little, the raw estimate
+// already says so, and the full constant would put points back that are not there (2026-12-06, table9:
+// 6.9 used against 1.6 actual at 10-30). A negative constant is left alone.
+double post_calibration(int lo, int hi, double raw) {
     struct Knot {
         int pool;
         double a, b;
     };
-    static const Knot k[] = {{2, -2.4, 0.81}, {3, -1.2, 0.69}, {5, 4.7, 0.50}, {10, 5.6, 0.48}, {30, 2.6, 0.50}};
+    static const Knot k[] = {{2, -1.9, 0.81}, {3, 0.7, 0.63}, {5, 1.6, 0.54}, {10, 5.3, 0.46}, {20, 2.1, 0.57}, {30, 3.0, 0.48}};
     constexpr int n = sizeof k / sizeof k[0];
-    if (m <= k[0].pool) return k[0].a + k[0].b * raw;
-    for (int i = 1; i < n; ++i)
-        if (m <= k[i].pool) {
-            const double t = static_cast<double>(m - k[i - 1].pool) / (k[i].pool - k[i - 1].pool);
-            return (k[i - 1].a + t * (k[i].a - k[i - 1].a)) + (k[i - 1].b + t * (k[i].b - k[i - 1].b)) * raw;
-        }
-    return k[n - 1].a + k[n - 1].b * raw;
+    double a = k[n - 1].a, b = k[n - 1].b;
+    if (lo <= k[0].pool) {
+        a = k[0].a, b = k[0].b;
+    } else {
+        for (int i = 1; i < n; ++i)
+            if (lo <= k[i].pool) {
+                const double t = static_cast<double>(lo - k[i - 1].pool) / (k[i].pool - k[i - 1].pool);
+                a = k[i - 1].a + t * (k[i].a - k[i - 1].a);
+                b = k[i - 1].b + t * (k[i].b - k[i - 1].b);
+                break;
+            }
+    }
+    if (a > 0 && hi > lo && lo > 0) a *= static_cast<double>(lo) / hi;
+    return a + b * raw;
 }
 }  // namespace
 
-BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
+namespace {
+// Everything analyze_bid searches, kept for the rest of the auction. What a hand is worth with and
+// without the lead does not depend on the bids made so far, and an auction that goes up a chip at
+// a time asks the same side again at every step (often four or five times). Later calls in the
+// same auction reuse the first call's searches and only redo the arithmetic of the decision.
+struct BidSearch {
+    // What the searches depend on: the hand as this side sees it, and the search settings.
+    struct Key {
+        uint64_t hand_serial = 0;
+        int me = -1, jockey = -1, pool0 = 0, pool1 = 0;
+        TileMask hand = 0;
+        int dets = 0, max_depth = 0, solve_tiles = 0, pip_weight = 0, tile_weight = 0, chance_max = 0;
+        int64_t nodes = 0, solve_first = 0;
+        double jockey_value = 0, win_value = 0;
+        bool equity = false, chance_draws = false, chance_taper = false;
+        const void* nn = nullptr;
+        const void* met = nullptr;
+        const void* hook = nullptr;
+        bool operator==(const Key&) const = default;
+    };
+    bool valid = false;
+    Key key;
+    uint64_t seed = 0;  // the seed its deals were sampled with
+    int bid_at = 0;     // the standing bid when it was searched
+    std::vector<std::vector<int>> mine;
+    std::vector<std::vector<int8_t>> mine_oc;
+    std::vector<std::vector<float>> mine_ge;
+    std::vector<double> theirs;
+    std::vector<int8_t> theirs_oc;
+    std::vector<float> theirs_ge;
+    std::vector<std::vector<Game>> mine_end;
+    std::vector<Game> theirs_end;
+    std::map<int, double> win_memo, concede_memo;
+    SearchStats st;
+};
+}  // namespace
+
+BidEval analyze_bid(const View& v, const SearchParams& p_in, SearchStats* stats) {
     if (v.phase() != Phase::Bidding) fail("analyze_bid: not bidding");
     const int me = v.me(), opp = v.opp();
-    const int D = p.determinizations;
-    std::vector<std::vector<int>> mine(D);
-    std::vector<std::vector<int8_t>> mine_oc(D);
-    std::vector<std::vector<float>> mine_ge(D);
-    std::vector<double> theirs(D);
-    std::vector<int8_t> theirs_oc(D);
-    std::vector<float> theirs_ge(D);
-    // Equity bidding: where each sampled hand ends (pools, next jockey) when nothing is paid.
-    std::vector<std::vector<Game>> mine_end(p.equity ? D : 0);
-    std::vector<Game> theirs_end(p.equity ? D : 0);
-    SearchStats st = run_dets(p, [&](int d, Searcher& s, DetResult&) {
+    const int D = p_in.determinizations;
+    // One kept search per seat and thread (a game's two sides are usually played from one thread).
+    static thread_local BidSearch kept[2];
+    BidSearch fresh;
+    BidSearch& bs = p_in.reuse_bid_search ? kept[me] : fresh;
+    const BidSearch::Key key{v.hand_serial(), me, v.jockey(), v.pool(0), v.pool(1), v.my_hand(), D, p_in.max_depth,
+                             p_in.solve_first_tiles, p_in.eval.pip_weight, p_in.eval.tile_weight, p_in.chance_max,
+                             p_in.nodes_per_det, p_in.solve_first, p_in.jockey_value, p_in.win_value, p_in.equity,
+                             p_in.chance_draws, p_in.chance_taper, p_in.eval.nn, met_active(),
+                             reinterpret_cast<const void*>(p_in.leaf_hook)};
+    // Reused only later in the same auction (a higher bid is standing), or when asked again with the
+    // same seed. The same position analyzed again with a new seed gets new deals, as it always did.
+    const bool reuse = bs.valid && bs.key == key && (v.current_bid() > bs.bid_at || bs.seed == p_in.seed);
+    if (!reuse) {
+        bs = BidSearch{};
+        bs.key = key;
+        bs.seed = p_in.seed;
+        bs.bid_at = v.current_bid();
+        bs.mine.resize(D), bs.mine_oc.resize(D), bs.mine_ge.resize(D);
+        bs.theirs.resize(D), bs.theirs_oc.resize(D), bs.theirs_ge.resize(D);
+        // Equity bidding: where each sampled hand ends (pools, next jockey) when nothing is paid.
+        bs.mine_end.resize(p_in.equity ? D : 0), bs.theirs_end.resize(p_in.equity ? D : 0);
+    }
+    SearchParams p = p_in;
+    p.seed = bs.seed;  // searches added later in the auction (a price searched) sample the same deals
+    auto& mine = bs.mine;
+    auto& mine_oc = bs.mine_oc;
+    auto& mine_ge = bs.mine_ge;
+    auto& theirs = bs.theirs;
+    auto& theirs_oc = bs.theirs_oc;
+    auto& theirs_ge = bs.theirs_ge;
+    auto& mine_end = bs.mine_end;
+    auto& theirs_end = bs.theirs_end;
+    auto& win_memo = bs.win_memo;
+    auto& concede_memo = bs.concede_memo;
+    SearchStats& st = bs.st;
+    if (!reuse) st = run_dets(p, [&](int d, Searcher& s, DetResult&) {
         std::mt19937_64 rng = det_rng(p, d);
         const Game g = v.determinize(rng);
         Game a = g;
@@ -557,6 +946,7 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         c.apply(theirs_acts[bi]);
         theirs_oc[d] = s.follow_line(c, me, &theirs_ge[d], p.equity ? &theirs_end[d] : nullptr);
     });
+    bs.valid = true;
 
     BidEval r;
     // My lead: I pick one tile without seeing the hidden tiles, so average each lead over
@@ -616,7 +1006,6 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
     // line wins for the 3, so the search had no reason to prefer the one that scores first, and
     // "they pay 2 and lead" looked survivable to a jockey on its last chip. It accepted two bids
     // in three that it could have topped for free, and lost 98% of those games.)
-    std::map<int, double> win_memo, concede_memo;
     const auto searched_win = [&](int c) -> double {
         if (c >= v.pool(me)) return -50.0;  // paying it ends the game
         if (const auto it = win_memo.find(c); it != win_memo.end()) return it->second;
@@ -704,9 +1093,12 @@ BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats) {
         // by how much depends on the score. Measured by `sbcheck post` (2026-11-07, 50,000 deals at
         // 64 x 20000): each deal played with each side holding the post, against the search's own
         // estimate beforehand. The best straight line actual = a + b x estimate, by the smaller pool.
+        // Measured again 2026-12-06 on table9 (48,000 deals at twelve scores, unequal ones included):
+        // knots refitted, and the constant scaled by smaller pool / bigger pool.
         // (The learned chip model is not used here: chips times a local slope misjudges the post late
         // in the game, e.g. at 2-2 it gave 24 points against an actual 55.)
-        const double target = post_calibration(std::min(v.pool(me), v.pool(opp)), gap0);
+        const double target =
+            post_calibration(std::min(v.pool(me), v.pool(opp)), std::max(v.pool(me), v.pool(opp)), gap0);
         const double shift = (gap0 - target) / 2;
         // Quick: the price taken off the pools where the unpaid line ended.
         const auto quick_win = [&, best_i](int c) {

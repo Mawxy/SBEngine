@@ -67,6 +67,10 @@ public:
 
     void legal_actions(std::vector<Action>& out) const;
     std::vector<Action> legal_actions() const;
+    // The play phase's legal actions into a fixed array (room for kMaxPlayMoves); returns how many.
+    // The same list in the same order as legal_actions, with no allocation: the search's move generator.
+    static constexpr int kMaxPlayMoves = 112;  // 21 tiles at most, 5 targets each at most
+    int play_moves(Action* out) const;
     void apply(const Action& a);
 
     Phase phase() const { return phase_; }

@@ -12,7 +12,19 @@
 // --param      jockey_value (chips credited for going out), win_value, bid_calibration, or
 //              equity (1 = play and bid by game equity from the match equity table, 0 = chips;
 //              e.g. --param equity --values 0,1 --baseline 0 tests equity against chips), or
-//              open_on_parity (1 = open at 2 when the walk-away is even, 0 = always open at 1)
+//              open_on_parity (1 = open at 2 when the walk-away is even, 0 = always open at 1), or
+//              solve_tiles (solve first: the most tiles in play for a sampled deal to be solved
+//              outright before the deepening search; 0 = never, 27 = the default, 28 = leads and
+//              bids too; e.g. --param solve_tiles --values 27,28 --baseline 0), or
+//              bid_reuse (1 = later bids of an auction reuse the first one's searches, 0 = search again), or
+//              chance_draws (the search does not know the order of the boneyard: a draw is a random
+//              pick from the tiles left in it. 0 = it follows each sampled deal's order, 1 = random
+//              in play decisions, 2 = in play and in the searches behind a bid), or
+//              chance_width n (as chance_draws 1 with n tiles tried at the first draw on a line
+//              instead of 6), chance_full n (n tiles tried at every draw)
+// --equity     1: both sides play and bid by game equity (the setting under test on top of that)
+// --cand-nodes nodes per sample for the tested value's side, if not the same as --nodes (a setting
+//              that needs a bigger search can be given one, to tell the idea from its cost)
 // --bidding    calibrated (default): bids come from the search, so jockey_value affects them.
 //              learned: the trained bidding model, which ignores jockey_value in bidding.
 // --models     folder with eval.bin / bid.bin / info.bin; omit for the untrained engine
@@ -213,8 +225,22 @@ void set_param(SearchParams& p, const std::string& name, double x) {
     else if (name == "bid_calibration") p.bid_calibration = x;
     else if (name == "equity") p.equity = x != 0;
     else if (name == "open_on_parity") p.open_on_parity = x != 0;
+    else if (name == "solve_tiles") {  // 0: the deepening search alone, as before 2026-12-11
+        if (x <= 0) p.solve_first = 0;
+        else p.solve_first_tiles = static_cast<int>(x);
+    } else if (name == "bid_reuse") p.reuse_bid_search = x != 0;
+    else if (name == "chance_draws") {  // 0: off; 1: in play; 2: in play and in the bid searches
+        p.play_chance_draws = x != 0;
+        p.chance_draws = x >= 2;
+    } else if (name == "chance_width") {  // 0: off; n: in play, n tiles tried at the first draw on a line
+        p.play_chance_draws = x != 0;
+        if (x > 0) p.chance_max = static_cast<int>(x);
+    } else if (name == "chance_full") {  // 0: off; n: in play, n tiles tried at every draw (no taper)
+        p.play_chance_draws = x != 0;
+        if (x > 0) p.chance_max = static_cast<int>(x), p.chance_taper = false;
+    }
     else {
-        std::fprintf(stderr, "unknown --param %s (use jockey_value, win_value, bid_calibration, equity or open_on_parity)\n", name.c_str());
+        std::fprintf(stderr, "unknown --param %s (use jockey_value, win_value, bid_calibration, equity, open_on_parity, solve_tiles, bid_reuse, chance_draws, chance_width or chance_full)\n", name.c_str());
         std::exit(1);
     }
 }
@@ -245,6 +271,8 @@ int main(int argc, char** argv) {
     const long long nodes = std::atoll(get("nodes", "4000").c_str());
     const std::string models_dir = get("models", "");
     const std::string bidding = get("bidding", "calibrated");
+    const bool base_equity = std::atoi(get("equity", "0").c_str()) != 0;
+    const long long cand_nodes = std::atoll(get("cand-nodes", "0").c_str());
     const std::string dir = get("dir", "sweep");
     const uint64_t seed = std::strtoull(get("seed", "1").c_str(), nullptr, 10);
     if (values.empty() || pairs < 1) {
@@ -270,7 +298,8 @@ int main(int argc, char** argv) {
     std::set<std::pair<int, int>> done;
     const std::string settings = param + " baseline " + fmt("%g", baseline) + ", " + std::to_string(dets) + "x" +
                                  std::to_string(nodes) + ", bidding " + bidding + ", models " + models_line + ", seed " +
-                                 std::to_string(seed);
+                                 std::to_string(seed) + (base_equity ? ", equity" : "") +
+                                 (cand_nodes > 0 ? ", tested side " + std::to_string(cand_nodes) + " nodes" : "");
     {
         std::ifstream in(csv);
         std::string line;
@@ -345,7 +374,8 @@ int main(int argc, char** argv) {
         std::ostringstream o;
         o << "# Sweep: " << param << "\n\n";
         o << "Each value plays the baseline (" << param << " = " << fmt("%g", baseline) << ") in pairs of full games, same deals, seats swapped.\n\n";
-        o << "Settings: " << dets << " samples x " << nodes << " nodes per decision, bidding " << bidding << ", models: " << models_line
+        o << "Settings: " << dets << " samples x " << nodes << " nodes per decision" << (cand_nodes > 0 ? " (tested side " + std::to_string(cand_nodes) + ")" : "")
+          << (base_equity ? ", both sides by equity" : "") << ", bidding " << bidding << ", models: " << models_line
           << ", " << threads << " threads.\n\n";
         o << "| " << param << " | games | win % | 95% range | chips per game vs baseline | hands per game |\n|---|---|---|---|---|---|\n";
         for (size_t i = 0; i < values.size(); ++i) {
@@ -398,7 +428,9 @@ int main(int argc, char** argv) {
                     p->determinizations = dets;
                     p->nodes_per_det = nodes;
                     if (bidding != "learned") p->bid_model = nullptr;
+                    p->equity = base_equity;
                 }
+                if (cand_nodes > 0) cand.nodes_per_det = cand_nodes;
                 set_param(cand, param, values[vi]);
                 set_param(base, param, baseline);
                 const uint64_t deal_seed = seed * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(pair) * 2654435761ULL + 1;

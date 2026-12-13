@@ -43,6 +43,56 @@ The search takes after Stockfish, adapted for hidden tiles. Stockfish searches o
 
 **Known limitation:** inside one sample the search knows the opponent's tiles and the draw order (strategy fusion). Averaging over samples and the information-set network reduce this but don't remove it.
 
+### Draws the search cannot foresee (2026-12-12)
+In play decisions the search no longer knows the order of the boneyard. A draw is a random pick from the tiles left in it and the search averages over them (up to 6 at the first draw on a line, then 3, then 2), as the all-tiles-visible read already did. Before, each sampled deal came with a draw order and the search planned around tiles nobody could know were coming. The opponent's tiles are still visible inside a sample, and the searches behind a bid still follow the sampled order.
+
+Full games against the engine that follows the sampled order, trained models, learned bidding, same deals with seats swapped:
+
+| engine | search | setting | games | win % | 95% range |
+|---|---|---|---|---|---|
+| chips | 12 x 4000 | random draws in play | 8,082 | 54.5 | 53.5 to 55.4 |
+| chips | 16 x 20000 | random draws in play | 1,942 | 55.2 | 53.2 to 57.2 |
+| equity | 12 x 4000 | random draws in play | 3,148 | 52.7 | 51.1 to 54.2 |
+| equity | 16 x 20000 | random draws in play | 1,580 | 54.2 | 52.0 to 56.3 |
+| equity | 12 x 4000 | in play and in the searches behind a bid | 3,148 | 52.0 | 50.4 to 53.5 |
+| chips | 12 x 4000 | control: sampled order, 5 times the nodes | 4,830 | 49.7 | 48.4 to 50.9 |
+
+The gain is from what is searched, not from searching more: five times the nodes on the sampled order won nothing. Doing it in the bid searches as well was no better than in play alone, and the bid calibrations were fitted to the search as it is, so bids are unchanged.
+
+It costs time. Averaging over draws rules out solve first (which plays one draw order out), and a play decision at 32 x 20000 takes about 200 ms instead of 44 by chips and 240 instead of 69 by equity; a hand takes 2.55 s and 3.26 s, still less than the 3.50 and 4.69 s it took before the speed work below.
+
+On by default (`SearchParams::play_chance_draws`); `SB_CHANCE=off` in the environment restores the sampled order for every program. `sbsweep --param chance_draws` tests it (also `chance_width` and `chance_full` for how many tiles are tried), `sbbench --chance 0|1` times it. Not yet tested: 64 x 20000, other widths, and the information-set blend weight, which was tuned on the old values. The match equity table was also built from games played the old way.
+
+### Speed (2026-12-11)
+Measured with `sbbench` on a Ryzen 7 3800XT, one thread, trained models, 32 samples x 20000 nodes, processor time (the machine was busy, so wall time would mislead). The whole-game and play rows are with `SB_CHANCE=off`: with random draws (the default since 2026-12-12) play decisions are not solved first, and the bid rows are what still applies.
+
+| | before | after | |
+|---|---|---|---|
+| Same search, same answers (180 fixed positions) | 85.3 s | 41.8 s | 2.0x |
+| Whole games by chips, per hand | 3.50 s | 1.06 s | 3.3x |
+| Whole games by equity, per hand | 4.69 s | 1.64 s | 2.9x |
+| Bid decision (chips / equity) | 905 / 1174 ms | 268 / 340 ms | 3.4x |
+| Play decision (chips / equity) | 126 / 146 ms | 43 / 70 ms | 2.9x / 2.1x |
+| Sampled deals played out exactly, after the lead (equity, 20000 nodes) | 82% | 97% | |
+
+What changed:
+
+- **Same answers, less work.** Move lists without allocation, the count after a play without copying the layout, pip totals from a table, the network evaluated with SSE2 or AVX2 (chosen when the program starts; the sums are taken in the same order, so the results are the same to the last bit), and the search table's memory handed from one search to the next instead of 8 MB allocated and cleared each time. With solve first off (`SB_SOLVE=off`) every value, depth and node count is what it was before: `sbbench` prints a fingerprint of all of them, and it is unchanged.
+- **Solve first.** Before the deepening search, each sampled deal gets one attempt at being played out to the end of the hand, capped at 4 times the node budget. The solver is a separate search built for that job: null-window search after the first move, narrow windows at the root, history ordering, and by chips a table that does not key on the pools (each entry records which pools it holds for), so the same tiles reached with other scores on the way count as the same position. After the lead the average decision costs about what it did (7,400 nodes per sample against 7,300) and 97% of the sampled deals are now exact instead of 82%; a full 28-tile deal takes it a median of about 60,000 nodes by equity and 30,000 by chips. When it finishes, the values are exact; when it does not, the deepening search runs exactly as it would have. On 2,600 decisions in each mode the two agreed on every deal both finished.
+- **Bids searched once per auction.** What a hand is worth with and without the lead does not change as the bids go up, so later bid decisions in the same auction reuse the first one's searches (`SearchParams::reuse_bid_search`).
+
+Solve first is on for every position after the lead when play follows the sampled draw order (`SB_CHANCE=off`). It is off for the 28-tile positions (bids and the lead) because `bid_calibration` and the post-search calibration were fitted to what the deepening search returns there; `SB_SOLVE_TILES=28` turns it on for those too, and `sbsweep --param solve_tiles` tests either against the old search in full games. `SB_SOLVE=<n>` sets the cap as a multiple of the node budget, `SB_SOLVE=off` restores the old search everywhere.
+
+**Strength is unchanged, as far as an hour of games can tell.** Full games by chips against the old search, 12 samples x 4000 nodes, trained models, same deals with seats swapped:
+
+| | games | win % | 95% range |
+|---|---|---|---|
+| Solve first after the lead (the default) | 3,280 | 49.1 | 47.6 to 50.6 |
+| Solve first everywhere (`SB_SOLVE_TILES=28`) | 3,278 | 50.6 | 49.1 to 52.1 |
+| Bid searches reused within an auction | 3,638 | 50.1 | 48.6 to 51.5 |
+
+More exact deals did not win more games: the engine was already at what sampling perfect-information deals can give, so the gain is time. The equity engine and the 64 x 20000 setting were not tested this way.
+
 ## Ways to use it
 | | Browser | Windows app |
 |---|---|---|
@@ -80,7 +130,7 @@ The CMake build searches on one thread. For multithreaded search, compile with `
 **Browser page:** `wasm/build_wasm.sh` (needs clang and the WASI sysroot 24; see the script header). It builds `wasm/sbengine.wasm` and then the page. After changing only the GUI template or an arena file, rebuild just the page:
 `python gui/build.py wasm/sbengine.wasm arena gui/spectacular-bid.html --standalone`
 
-**Windows app and trainer:** `desktop/build_windows.sh` (needs `pip install ziglang==0.13.0`). It embeds the built page into `tools/gui_html.h` and writes `desktop/SpectacularBid.exe` and `desktop/sbtrain.exe`. Build the page first. The exes and `tools/gui_html.h` are build output and are not in the repo.
+**Windows app and trainer:** `desktop/build_windows.sh` (needs `pip install ziglang==0.13.0`). It embeds the built page into `tools/gui_html.h` and writes `desktop/SpectacularBid.exe`, `desktop/sbtrain.exe` and the tools (`OUT=<folder>` writes them elsewhere, `PYTHON=python` picks the interpreter). Build the page first. The exes and `tools/gui_html.h` are build output and are not in the repo.
 
 **HaviEngine bundles** are built with esbuild from the HaviEngine repo's `src`, as an IIFE with global name `HaviEngine`. The current bundle exports `createSearch`, `buildDeterminizedStateV2`, `evaluateSPRT`, `DEFAULT_WEIGHTS`, `setMatchEquity`, `buildBaseline` and `deriveSecond`:
 
@@ -100,7 +150,7 @@ npx esbuild entry.js --bundle --format=iife --global-name=HaviEngine --alias:@=<
 | `src/sbg.*` | `.sbg` game records: reader and line helpers (the writer is in `session.cpp`) |
 | `src/nnue.*`, `src/nnue_weights.cpp` | NNUE network; no weights are compiled in, trained ones load from files |
 | `src/mlp.*`, `src/models.*` | Small sparse network and trainer; bidding and info-set features; model loading |
-| `tests/test_rules.cpp` | Rule scenarios, inference checks, search vs brute-force minimax, random self-play invariants |
+| `tests/test_rules.cpp` | Rule scenarios, inference checks, search vs brute-force minimax, solver vs deepening search, fast paths vs plain ones, random self-play invariants |
 | `tools/sbcli.cpp` | Command-line front end |
 | `tools/desktop.cpp` | Windows app (local server + Edge app window) |
 | `tools/sbtrain.cpp` | Unattended training: self-play data, training, head-to-head gates, resumable |
@@ -108,6 +158,7 @@ npx esbuild entry.js --bundle --format=iife --global-name=HaviEngine --alias:@=<
 | `tools/gendata.cpp`, `tools/train_nnue.cpp` | First NNUE experiment's data and training tools |
 | `tools/bidstudy.cpp` | Bid values over random hands |
 | `tools/sbsweep.cpp` | Tests a setting (such as `jockey_value`) in full self-play games, scored by games won |
+| `tools/sbbench.cpp` | Speed benchmark on fixed positions and whole games, with a fingerprint of every answer to show two builds decide the same |
 | `wasm/` | WebAssembly entry points and build script |
 | `gui/` | Browser GUI template; `build.py` embeds the engine and HaviEngine into one page |
 | `arena/` | HaviEngine bundles and adapters, batch runners |

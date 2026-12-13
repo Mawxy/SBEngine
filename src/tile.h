@@ -59,10 +59,24 @@ constexpr TileMask tile_bit(int t) { return TileMask{1} << t; }
 inline int tile_count(TileMask m) { return std::popcount(m); }
 inline int first_tile(TileMask m) { return std::countr_zero(m); }
 
-inline int pip_total(TileMask m) {
-    int s = 0;
-    for (; m; m &= m - 1) s += tile_pips(first_tile(m));
+namespace detail {
+// Pip totals of every 8-tile slice of a mask, so a hand's total is four lookups.
+constexpr std::array<std::array<uint8_t, 256>, 4> make_pip_sums() {
+    std::array<std::array<uint8_t, 256>, 4> s{};
+    for (int b = 0; b < 4; ++b)
+        for (int v = 0; v < 256; ++v) {
+            int sum = 0;
+            for (int i = 0; i < 8; ++i)
+                if ((v >> i & 1) && b * 8 + i < kNumTiles) sum += tile_pips(b * 8 + i);
+            s[b][v] = static_cast<uint8_t>(sum);
+        }
     return s;
+}
+}  // namespace detail
+inline constexpr std::array<std::array<uint8_t, 256>, 4> kPipSums = detail::make_pip_sums();
+
+inline int pip_total(TileMask m) {
+    return kPipSums[0][m & 255] + kPipSums[1][m >> 8 & 255] + kPipSums[2][m >> 16 & 255] + kPipSums[3][m >> 24 & 255];
 }
 
 // Nearest multiple of 5, expressed in chips (5 points each). 12 -> 2, 13 -> 3.

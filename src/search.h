@@ -27,6 +27,21 @@
 
 namespace sb {
 
+// Process-wide defaults for solve first (SearchParams::solve_first), so every tool can be run
+// with another setting without a new option in each: the environment variables
+//   SB_SOLVE=off | <cap as a multiple of nodes_per_det>     (default 4)
+//   SB_SOLVE_TILES=<most tiles in play for an attempt>      (default 27: every position after the
+//                                                            lead; 28 also solves leads and bids)
+// are read once, the first time a search asks.
+//   SB_CHANCE=off                                           play decisions follow each sampled deal's
+//                                                            draw order, as before 2026-12-12
+struct SearchDefaults {
+    double solve_first_factor = 4.0;
+    int solve_first_tiles = 27;
+    bool play_chance_draws = true;
+};
+SearchDefaults& search_defaults();
+
 struct EvalParams {
     // Static evaluation at the search horizon, centichips, side-to-move view.
     // With a network (NNUE) it is used; otherwise the classic formula below.
@@ -57,11 +72,25 @@ struct SearchParams {
     // The long bid audit of 2026-11-11 (table6) had opening at 1 ahead by 1.0 point (se 0.3) over
     // 24,747 such decisions. Kept as a switch so the two can be played against each other.
     bool open_on_parity = false;
+    // Within one auction, later bid decisions by the same side reuse the searches of its first
+    // (the worth of the hand with and without the lead does not change as the bids go up). False:
+    // every bid decision samples and searches again, as before 2026-12-11.
+    bool reuse_bid_search = true;
     // Learned models (defaults: whatever the front end loaded; see models.h).
     const Mlp* bid_model = models().bid;    // replaces the calibrated PIMC lead value
     const Mlp* info_model = models().info;  // blended into root move values
     float info_weight = models().info_weight;
     EvalParams eval;
+    // Solve first. Most positions past the first few plays of a hand can be searched to the end of
+    // the hand, and going straight there costs about a third of the nodes that working up through
+    // every depth does. So before the usual search each sampled deal gets one attempt at the full
+    // hand, capped at this many nodes (0: never; -1: the default, set from nodes_per_det), and only
+    // when few enough tiles are still in play for it to be likely (solve_first_tiles: tiles in the
+    // two hands and the boneyard). If the attempt finishes, its values are the exact ones the
+    // deepening search ends on. If it does not, the deepening search runs as if nothing had been
+    // tried, node for node, so a deal that is not solved gets exactly the values it got before.
+    int64_t solve_first = -1;
+    int solve_first_tiles = -1;  // -1: the default (search_defaults())
     // Draws as chance events: a draw is a random pick from the tiles left in the boneyard,
     // so the search averages over them instead of following one sampled order (which lets
     // it plan around tiles nobody can know are coming). Each chance draw costs one ply.
@@ -70,6 +99,11 @@ struct SearchParams {
     // (chance_max, then 3, then 2); past that a draw just takes the sampled next tile.
     // The determinizations average over those later draws instead.
     bool chance_draws = false;
+    // The same for a player's own play decisions only (analyze_moves, and choose_action when it
+    // is a play): bids are searched as before, on each sample's draw order. On by default since
+    // 2026-12-12: it won 54 to 55% of full games against the engine without it (README; sbsweep
+    // --param chance_draws). Such a search is not solved first: solve first plays one draw order out.
+    bool play_chance_draws = search_defaults().play_chance_draws;
     int chance_max = 6;
     bool chance_taper = true;  // false: chance_max tiles at every chance draw (exact expectimax when it covers them all)
     uint64_t seed = 1;
@@ -139,6 +173,9 @@ struct BidEval {
 class Searcher {
 public:
     explicit Searcher(const SearchParams& p, int tt_bits = 20);
+    ~Searcher();
+    Searcher(const Searcher&) = delete;
+    Searcher& operator=(const Searcher&) = delete;
 
     // Values (centichips, for the player to move in g) of every action in `acts`,
     // by iterative deepening until solved or the node budget is spent.
@@ -154,20 +191,26 @@ public:
                        std::vector<std::pair<int8_t, int8_t>>* pays = nullptr);
 
     int64_t nodes() const { return total_nodes_; }
+    // Of those, nodes spent on solve-first attempts that did not finish.
+    int64_t wasted_nodes() const { return wasted_nodes_; }
     int last_depth() const { return last_depth_; }
     bool last_exact() const { return last_exact_; }
 
 private:
     struct TTEntry {
-        uint64_t key = 0;
-        int32_t value = 0;
-        int8_t depth = -1;
-        int8_t bound = 0;  // 1 exact, 2 lower, 3 upper
-        int8_t tile = -1;
-        int8_t target = -1;  // best move's target as an end code (tt_target_code in search.cpp), not an arm index
+        uint64_t key;    // the position's key mixed with the searcher's tag; 0 in an entry never written
+        int32_t value;
+        int8_t depth;
+        int8_t bound;    // 1 exact, 2 lower, 3 upper
+        int8_t tile;
+        int8_t target;   // best move's target as an end code (tt_target_code in search.cpp), not an arm index
     };
 
     int negamax(const Game& g, int depth, int alpha, int beta, int ply);
+    // The exact solver (solve first): the hand searched to its end, no depth, no evaluation.
+    void solve_root(const Game& g, const std::vector<Action>& acts, std::vector<int>& values);
+    int solve(const Game& g, int alpha, int beta, int ply);
+    int solve_child(const Game& g, const Game& c, const Action& m, int alpha, int beta, int ply);
     // Value of a forced draw for the player to move, averaged over the tiles it could be.
     int chance_value(const Game& g, int depth, int ply);
     int chance_width() const {
@@ -178,28 +221,43 @@ private:
     int child_value(const Game& g, const Game& c, const Action& m, int depth, int alpha, int beta, int ply);
     int terminal(const Game& c, int p) const;
     int evaluate(const Game& g) const;
-    uint64_t hash(const Game& g) const;
-    void order(const Game& g, std::vector<Action>& moves, int tt_tile, int tt_target) const;
+    uint64_t hash_with(const Game& g, uint64_t salt, bool pools) const;
+    uint64_t hash(const Game& g) const { return hash_with(g, salt_, true); }
+    // The solver's key: its own table generation, and by chips no pools (see the solver in search.cpp).
+    uint64_t solve_hash(const Game& g) const { return hash_with(g, solve_salt_, p_.equity); }
+    struct SolveEntry;
+    void order(const Game& g, Action* moves, int count, int tt_tile, int tt_target) const;
 
     SearchParams p_;
-    std::vector<TTEntry> tt_;
+    TTEntry* tt_ = nullptr;      // a block from the shared store (search.cpp), given back when this searcher goes
+    uint64_t* hint_ = nullptr;   // solve, by equity: best move of a position whatever the pools (same block)
+    int tt_bits_;
     uint64_t tt_mask_;
+    uint64_t tag_ = 0;           // mixed into every key stored: what earlier searchers left in the block never matches
     uint64_t salt_ = 0;
+    uint64_t solve_salt_ = 0;
+    bool solved_ = false;    // the last root_values was answered by the solver (follow_line reads its entries)
+    int need_lo_[2] = {1, 1};  // solve: the pool conditions of the subtree just searched (see search.cpp)
+    bool need_ex_[2] = {false, false};
     int chance_depth_ = 0;  // chance draws above the current node
     int64_t nodes_ = 0;
     int64_t total_nodes_ = 0;
+    int64_t wasted_nodes_ = 0;
+    int max_ply_ = 0;  // deepest node of the current solve
+    int hist_[2][kNumTiles][16] = {};  // solve: how often each play (side, tile, end it goes on) has refuted a line
     int64_t hard_limit_ = 0;
     bool stop_ = false;
     bool hit_horizon_ = false;
     int last_depth_ = 0;
     bool last_exact_ = false;
-    std::vector<std::vector<Action>> move_stack_;
+    std::vector<std::array<Action, Game::kMaxPlayMoves>> move_stack_;
 };
 
 // Rank my legal moves (my turn, play phase). Sorted best first.
 std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p, SearchStats* stats = nullptr);
 
 // Value of the lead in a bidding phase and a suggested bid action.
+// (Later calls in the same auction reuse the first call's searches: SearchParams::reuse_bid_search.)
 BidEval analyze_bid(const View& v, const SearchParams& p, SearchStats* stats = nullptr);
 
 // Position evaluation in chips (rest of the hand, my point of view), whoever is

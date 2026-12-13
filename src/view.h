@@ -57,6 +57,9 @@ public:
 
     int me() const { return me_; }
     int opp() const { return 1 - me_; }
+    // A number no other hand of any view in this process has (copies of this view keep it):
+    // lets a search made for this hand be recognized as such later in the same hand.
+    uint64_t hand_serial() const { return hand_serial_; }
     Phase phase() const { return phase_; }
     int to_move() const { return to_move_; }
     int jockey() const { return jockey_; }
@@ -97,6 +100,7 @@ private:
     int jockey_ = -1;
     int winner_ = -1;
     int hand_number_ = 0;
+    uint64_t hand_serial_ = 0;
     std::array<int, 2> pool_{};
     TileMask my_hand_ = 0;
     Layout layout_;

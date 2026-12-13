@@ -1,9 +1,12 @@
 #include "view.h"
 
 #include <algorithm>
+#include <atomic>
 #include "fail.h"
 
 namespace sb {
+
+static std::atomic<uint64_t> g_hand_serials{0};
 
 int lead_key(int t) { return is_double(t) ? 1000 + tile_hi(t) : tile_pips(t) * 10 + tile_hi(t); }
 
@@ -57,6 +60,7 @@ void View::start_hand(TileMask my_hand, int leader) {
     passes_ = 0;
     last_end_ = HandEnd::None;
     ++hand_number_;
+    hand_serial_ = ++g_hand_serials;
 
     if (jockey_ >= 0) {
         phase_ = Phase::Bidding;

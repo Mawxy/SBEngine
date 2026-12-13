@@ -118,25 +118,41 @@ void Game::legal_actions(std::vector<Action>& out) const {
         return;
     }
     if (phase_ != Phase::Play) return;
+    Action buf[kMaxPlayMoves];
+    const int n = play_moves(buf);
+    out.assign(buf, buf + n);
+}
 
+int Game::play_moves(Action* out) const {
+    int n = 0;
     if (layout_.empty()) {
         if (forced_lead_ >= 0) {
-            out.push_back(Action::play(forced_lead_, kTargetLead));
+            out[n++] = Action::play(forced_lead_, kTargetLead);
         } else {
-            for (TileMask m = hand_[to_move_]; m; m &= m - 1) out.push_back(Action::play(first_tile(m), kTargetLead));
+            for (TileMask m = hand_[to_move_]; m; m &= m - 1) out[n++] = Action::play(first_tile(m), kTargetLead);
         }
-        return;
+        return n;
     }
-
-    std::vector<int8_t> tg;
+    // Arms that are the first with their end (equal ends are one move), then the spinner slot:
+    // per tile, the order Layout::targets lists them in.
+    int8_t arm[4], pip[4];
+    int na = 0;
+    for (int i = 0; i < layout_.arm_count(); ++i) {
+        bool dup = false;
+        for (int j = 0; j < i; ++j) dup |= (layout_.arm(j) == layout_.arm(i));
+        if (!dup) arm[na] = static_cast<int8_t>(i), pip[na++] = layout_.arm(i).pip;
+    }
+    const int sp = layout_.spinner_open() ? layout_.spinner_pip() : -1;
     for (TileMask m = hand_[to_move_] & layout_.playable_mask(); m; m &= m - 1) {
         const int t = first_tile(m);
-        tg.clear();
-        layout_.targets(t, tg);
-        for (int8_t x : tg) out.push_back(Action::play(t, x));
+        const int hi = tile_hi(t), lo = tile_lo(t);
+        for (int i = 0; i < na; ++i)
+            if (hi == pip[i] || lo == pip[i]) out[n++] = Action::play(t, arm[i]);
+        if (hi == sp || lo == sp) out[n++] = Action::play(t, kTargetSpinner);
     }
-    if (!out.empty()) return;
-    out.push_back(boneyard_size() > 0 ? Action::draw() : Action::pass());
+    if (n) return n;
+    out[n++] = boneyard_size() > 0 ? Action::draw() : Action::pass();
+    return n;
 }
 
 std::vector<Action> Game::legal_actions() const {
