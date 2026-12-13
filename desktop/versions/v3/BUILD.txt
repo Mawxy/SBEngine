@@ -1,0 +1,8 @@
+Flightline version 3, built 2026-12-12 from tag v3 (commit 5628080), nothing else.
+Version 2 plus the same-answer speedups, solve first, play decisions that treat draws as random,
+and the BotArena move API v1.2 reader changes. See VERSIONS.md.
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh.
+Files: sbcli.exe, sbcheck.exe, sbsweep.exe, sbtable.exe, sbbench.exe. The app and sbtrain are not built here.
+The programs report themselves as v3.0. Table6 is compiled in; give --met for another table.
+Linux build of the same source: unit tests 4,584,967 passed, 0 failed.
+Never overwrite this folder: a changed engine is a new version in a new folder.

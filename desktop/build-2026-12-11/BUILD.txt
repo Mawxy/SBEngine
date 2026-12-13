@@ -1,0 +1,6 @@
+Built 2026-12-11 from SBEngine-clean at commit 9fa307d plus two changes not yet committed:
+  src/search.cpp    post_calibration takes both pools: knots refitted on table9 (2026-12-06), constant scaled by smaller pool / bigger pool
+  tools/sbcheck.cpp rollout report shows two decimals once a state has 20,000 games
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh.
+Files: sbcheck.exe, sbcli.exe, sbsweep.exe, sbtable.exe. The exes in desktop\ are the older builds and were left as they are.
+Linux build of the same source: unit tests 4,528,211 passed, 0 failed.

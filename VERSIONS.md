@@ -9,9 +9,9 @@ games won, before it builds a table or goes to the arena.
 
 | Version | Tag | What it is | Table | Models | Windows programs |
 |---|---|---|---|---|---|
-| 1 | `v1` | The first engine with the trained networks and the match equity table: NNUE evaluation, learned bidding, info-set network, equity play (N+), the opener bids the minimum. Source as of 2026-12-05. | table6, compiled in | round 2 (`training2\promoted`) | None built from this exact source. The arena's `sbcli.exe` of 2026-11-10 is an earlier build of it (before the opener-minimum rule of 11-11). Build from the tag for back-tests. |
+| 1 | `v1` | The first engine with the trained networks and the match equity table: NNUE evaluation, learned bidding, info-set network, equity play (N+), the opener bids the minimum. Source as of 2026-12-05. | table6, compiled in | round 2 (`training2\promoted`) | `desktop\versions\v1`, built from the tag. The arena's `sbcli.exe` of 2026-11-10 is an earlier build of this code (before the opener-minimum rule of 11-11), not this version exactly. |
 | 2 | `v2` | Version 1 with the post correction taking both pools (knots refitted on table9, constant scaled by smaller pool / bigger pool). | table6, compiled in | round 2 | `desktop\build-2026-12-11` (reports itself as v1.0) |
-| 3 | `v3` | Version 2 with: same-answer speedups (about 3 times faster per hand), solve first, play decisions that treat boneyard draws as random, and the BotArena move API v1.2 (server replies, GWC% and comment columns in the record reader). | table6, compiled in | round 2 | not built yet |
+| 3 | `v3` | Version 2 with: same-answer speedups (about 3 times faster per hand), solve first, play decisions that treat boneyard draws as random, and the BotArena move API v1.2 (server replies, GWC% and comment columns in the record reader). | table6, compiled in | round 2 | `desktop\versions\v3` |
 
 ## What is known about each step
 
@@ -32,4 +32,5 @@ games won, before it builds a table or goes to the arena.
 1. Change `kEngineVersion` in `src/session.h` and add a row here.
 2. Tag the commit (`v4`, ...).
 3. Build into a folder of its own: `OUT=desktop/versions/v4 desktop/build_windows.sh`.
-4. Play it against the version before it. Write the result under "What is known about each step".
+4. Play it against the version before it: set the two versions at the top of `desktop\Run-Version-Duel.bat`
+   (it runs `arena/version_duel.mjs`). Write the result under "What is known about each step".

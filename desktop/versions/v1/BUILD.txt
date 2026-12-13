@@ -1,0 +1,7 @@
+Flightline version 1, built 2026-12-12 from tag v1 (commit 9fa307d), nothing else.
+The first engine with the trained networks and the match equity table (source as of 2026-12-05). See VERSIONS.md.
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh.
+Files: sbcli.exe, sbcheck.exe, sbsweep.exe, sbtable.exe. The app and sbtrain are not built here.
+The programs report themselves as v1.0. Table6 is compiled in; give --met for another table.
+Linux build of the same source: unit tests 4,528,321 passed, 0 failed.
+Never overwrite this folder: a changed engine is a new version in a new folder.
