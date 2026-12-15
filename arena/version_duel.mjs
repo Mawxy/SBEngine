@@ -8,6 +8,11 @@
 //                               [--a-dets N] [--a-nodes N] [--b-dets N] [--b-nodes N]
 //                               [--a-bid-dets N] [--a-bid-nodes N] [--b-bid-dets N] [--b-bid-nodes N]
 //                               [--a-env NAME=VALUE,NAME=VALUE] [--b-env ...]
+// --pair-seeds  both games of a pair give the engines the same search seed at the same point of the
+//            game (without it the seed also depends on which game of the pair it is). Two programs that
+//            would choose the same then DO choose the same, so the two games of a pair stay move for
+//            move alike until the versions really disagree, and a pair they never disagree in is an
+//            exact split. arena/duel_divergences.py lists those first disagreements.
 // A side's bid size is its search size unless given: with the same bid size on both sides and
 // different search sizes, only the play decisions differ.
 //
@@ -58,6 +63,7 @@ cfg.side = { a: sideOf("a"), b: sideOf("b") };
 const sideText = (k) => { const x = cfg.side[k]; return `${x.dets}x${x.nodes}${x.bidDets !== x.dets || x.bidNodes !== x.nodes ? ` (bids ${x.bidDets}x${x.bidNodes})` : ""}${x.envText ? " " + x.envText : ""}`; };
 const sideLong = (k) => { const x = cfg.side[k]; return `${x.dets} deals x ${x.nodes} nodes${x.bidDets !== x.dets || x.bidNodes !== x.nodes ? ` (bids: ${x.bidDets} x ${x.bidNodes})` : ""}${x.envText ? " with " + x.envText : ""}`; };
 cfg.uneven = sideText("a") !== sideText("b") || sideText("a") !== `${cfg.dets}x${cfg.nodes}`;
+cfg.pairSeeds = !!args["pair-seeds"];
 cfg.dir = args.dir ?? `duel-${cfg.aName}-${cfg.bName}`;
 
 if (args.worker) await workerMain(); else await masterMain();
@@ -109,7 +115,7 @@ async function workerMain() {
         const mover = S.toMove === bSeat ? B : A;
         const tm = Date.now();
         const bid = S.phase === "bidding";
-        const r = await mover.cmd(`botchoice ${bid ? mover.side.bidDets : mover.side.dets} ${bid ? mover.side.bidNodes : mover.side.nodes} ${g * 1000 + S.history.length}`);
+        const r = await mover.cmd(`botchoice ${bid ? mover.side.bidDets : mover.side.dets} ${bid ? mover.side.bidNodes : mover.side.nodes} ${(cfg.pairSeeds ? Math.floor(g / 2) * 2 : g) * 1000 + S.history.length}`);
         if (!bid) { think[mover === B ? "b" : "a"] += (Date.now() - tm) / 1000; asked[mover === B ? "b" : "a"]++; }
         if (!r.ok) throw new Error(`botchoice (${mover.label}): ${r.error}`);
         S = await both(`move ${r.move}`);
@@ -130,7 +136,7 @@ async function masterMain() {
   for (const p of [cfg.a, cfg.b]) if (!fs.existsSync(p)) { console.error(`not found: ${p}`); process.exit(1); }
   fs.mkdirSync(cfg.dir, { recursive: true });
   const csv = path.join(cfg.dir, "games.csv"), sbg = path.join(cfg.dir, "games.sbg"), hcsv = path.join(cfg.dir, "hands.csv");
-  const settings = `# ${cfg.aName} (${cfg.a}) against ${cfg.bName} (${cfg.b}), bot ${cfg.bot}, ${cfg.uneven ? `${cfg.aName} ${sideText("a")}, ${cfg.bName} ${sideText("b")}` : `${cfg.dets}x${cfg.nodes}`}, models ${cfg.models || "none"}, seed ${cfg.seed}`;
+  const settings = `# ${cfg.aName} (${cfg.a}) against ${cfg.bName} (${cfg.b}), bot ${cfg.bot}, ${cfg.uneven ? `${cfg.aName} ${sideText("a")}, ${cfg.bName} ${sideText("b")}` : `${cfg.dets}x${cfg.nodes}`}, models ${cfg.models || "none"}, seed ${cfg.seed}${cfg.pairSeeds ? ", pair seeds" : ""}`;
   const header = "game,b_seat,b_won,hands,pool_b,pool_a,net_chips_b,hand_nets_b,seconds,think_a,think_b,asked_a,asked_b";
   const rows = [];
   if (fs.existsSync(csv)) {
@@ -282,8 +288,8 @@ async function masterMain() {
       `- Games thrown out on errors this session: ${errors}.`,
       "",
       cfg.uneven
-        ? `Settings: both sides Flightline ${cfg.bot}; ${cfg.aName} ${sideLong("a")}; ${cfg.bName} ${sideLong("b")}; 1 thread per program, models ${cfg.models || "none"}, seed ${cfg.seed}, ${cfg.workers} games at a time.`
-        : `Settings: both sides Flightline ${cfg.bot}, ${cfg.dets} deals x ${cfg.nodes} nodes, 1 thread per program, models ${cfg.models || "none"}, seed ${cfg.seed}, ${cfg.workers} games at a time.`,
+        ? `Settings: both sides Flightline ${cfg.bot}; ${cfg.aName} ${sideLong("a")}; ${cfg.bName} ${sideLong("b")}; 1 thread per program, models ${cfg.models || "none"}, seed ${cfg.seed}${cfg.pairSeeds ? " (the same search seeds in both games of a pair)" : ""}, ${cfg.workers} games at a time.`
+        : `Settings: both sides Flightline ${cfg.bot}, ${cfg.dets} deals x ${cfg.nodes} nodes, 1 thread per program, models ${cfg.models || "none"}, seed ${cfg.seed}${cfg.pairSeeds ? " (the same search seeds in both games of a pair)" : ""}, ${cfg.workers} games at a time.`,
       ids ? `${cfg.aName}: ${cfg.a}, ${ids.a.id} [${ids.a.models}]. ${cfg.bName}: ${cfg.b}, ${ids.b.id} [${ids.b.models}].` : `${cfg.aName}: ${cfg.a}. ${cfg.bName}: ${cfg.b}.`,
       "",
       ...(thinkLine ? [thinkLine, ""] : []),

@@ -23,11 +23,11 @@ set /a WORKERS=%NUMBER_OF_PROCESSORS%-1
 
 echo.
 echo ===== Job 1 of 2: sees the other side's tiles when it plays, 2,000 games =====
-node ..\arena\version_duel.mjs --a versions\see-test\sbcli.exe --b versions\see-test\sbcli.exe --a-name usual --b-name sees-plays --models %MODELS% --bot N+ --games 2000 --dets 64 --nodes 20000 "--b-env" "SB_SEE=plays" --workers %WORKERS% --dir duel-ceiling-plays
+node ..\arena\version_duel.mjs --a versions\see-test\sbcli.exe --b versions\see-test\sbcli.exe --a-name usual --b-name sees-plays --models %MODELS% --bot N+ --games 2000 --dets 64 --nodes 20000 --pair-seeds "--b-env" "SB_SEE=plays" --workers %WORKERS% --dir duel-ceiling-plays
 
 echo.
 echo ===== Job 2 of 2: sees the other side's tiles when it bids, 2,000 games =====
-node ..\arena\version_duel.mjs --a versions\see-test\sbcli.exe --b versions\see-test\sbcli.exe --a-name usual --b-name sees-bids --models %MODELS% --bot N+ --games 2000 --dets 64 --nodes 20000 "--b-env" "SB_SEE=bids" --workers %WORKERS% --dir duel-ceiling-bids
+node ..\arena\version_duel.mjs --a versions\see-test\sbcli.exe --b versions\see-test\sbcli.exe --a-name usual --b-name sees-bids --models %MODELS% --bot N+ --games 2000 --dets 64 --nodes 20000 --pair-seeds "--b-env" "SB_SEE=bids" --workers %WORKERS% --dir duel-ceiling-bids
 
 echo.
 echo Stopped or finished. Results: duel-ceiling-plays\REPORT.md and duel-ceiling-bids\REPORT.md
