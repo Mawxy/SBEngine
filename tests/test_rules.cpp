@@ -558,6 +558,34 @@ static void test_search_smoke() {
     CHECK(be.suggestion.kind == Action::Bid);
 }
 
+static void test_takes_the_win_on_the_table() {
+    // 1 chip each, I am jockey and lead. [4-1] and [5-0] score on the first tile and end the game.
+    // The search also rates [1-1] a certain win (it finds one in every sampled deal, seeing every
+    // tile), and [1-1] comes first in tile order. Deal 12520 of the 1-1 rollout of 2026-12-12.
+    Game g;
+    g.set_pools(1, 1);
+    g.set_jockey(0);
+    g.deal(make_order({T(1, 1), T(3, 1), T(4, 0), T(4, 1), T(5, 0), T(5, 1), T(5, 3)},
+                      {T(1, 0), T(2, 0), T(3, 0), T(6, 0), T(6, 2), T(6, 5), T(6, 6)}));
+    for (int equity = 0; equity < 2; ++equity) {
+        SearchParams p;
+        p.determinizations = 16;
+        p.nodes_per_det = 5000;
+        p.equity = equity != 0;
+        View v(0);
+        v.new_game();
+        v.set_jockey(0);
+        v.set_pools(1, 1);
+        v.start_hand(g.hand(0), -1);
+        v.observe(1, Action::make_bid(0));
+        const auto wins = [&](const Action& a) { return a.kind == Action::Play && (a.tile == T(4, 1) || a.tile == T(5, 0)); };
+        CHECK(wins(choose_action(v, p)));
+        const auto moves = analyze_moves(v, p);
+        CHECK_EQ(moves.size(), size_t(7));
+        CHECK(wins(moves[0].action) && wins(moves[1].action) && !wins(moves[2].action));
+    }
+}
+
 static void test_search_smoke_equity() {
     Game g;
     g.set_pools(12, 20);
@@ -1703,6 +1731,7 @@ int main() {
     test_met_edge();
     test_search_exact_equity();
     test_search_smoke_equity();
+    test_takes_the_win_on_the_table();
     test_view_inference();
     test_search_exact();
     test_search_smoke();

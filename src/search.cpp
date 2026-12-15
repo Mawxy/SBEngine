@@ -749,6 +749,15 @@ std::mt19937_64 det_rng(const SearchParams& p, int d) { return std::mt19937_64(m
 
 }  // namespace
 
+// True when this play scores enough on the board to end the game in my favour right now, whatever
+// the hidden tiles are. (A win that needs the count of the opponent's remaining tiles is not one.)
+static bool wins_now(const View& v, const Action& a) {
+    if (a.kind != Action::Play) return false;
+    View after = v;
+    after.observe(v.me(), a);
+    return after.phase() == Phase::GameOver && after.winner() == v.me();
+}
+
 std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p_in, SearchStats* stats) {
     if (v.phase() != Phase::Play || v.to_move() != v.me()) fail("analyze_moves: not my move");
     SearchParams p = p_in;
@@ -809,6 +818,12 @@ std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p_in, Sea
         }
     }
     std::stable_sort(out.begin(), out.end(), [](const MoveEval& a, const MoveEval& b) { return a.ev > b.ev; });
+    // A play that wins the game now goes first, whatever the search says of the others. The search
+    // plays out each sampled deal with every tile in view, so it can rate a slower line as just as
+    // certain a win when that win depends on tiles I will not be able to see at the table. Found in
+    // the 1-1 rollout of 2026-12-12: holding [1-1] [4-1] [5-0] it valued all three leads at +50, led
+    // [1-1] (first in tile order) and lost most of those games; [4-1] and [5-0] win on the spot.
+    std::stable_partition(out.begin(), out.end(), [&](const MoveEval& m) { return wins_now(v, m.action); });
     if (stats) *stats = st;
     return out;
 }
@@ -1303,6 +1318,8 @@ Action choose_action(const View& v, const SearchParams& p) {
     if (v.phase() == Phase::Bidding) return analyze_bid(v, p).suggestion;
     const std::vector<Action> acts = v.legal_actions();
     if (acts.size() == 1) return acts[0];
+    for (const Action& a : acts)
+        if (wins_now(v, a)) return a;  // no search needed, and none can do better
     return analyze_moves(v, p).front().action;
 }
 
