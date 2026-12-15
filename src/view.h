@@ -48,6 +48,10 @@ public:
     // Nothing is inferred about the opponent's tiles.
     void set_position(TileMask my_hand, const Layout& layout, int opp_count, int to_move);
     void end_hand(HandEnd e, int jockey);
+    // Testing only: tell this view exactly which tiles the opponent holds, as if it had read them
+    // perfectly from the bids and plays. Every sampled deal then gives the opponent that hand; the
+    // boneyard's order stays unknown. The most that reading the opponent's hand could ever be worth.
+    void reveal_opp(TileMask opp_hand);
 
     // Sample a full game state consistent with this view. `ok` reports whether
     // all inference constraints could be honored.

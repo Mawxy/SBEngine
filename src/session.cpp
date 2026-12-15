@@ -671,7 +671,17 @@ std::string Session::command(const std::string& line) {
         p.determinizations = args.size() > 1 ? std::max(1, std::atoi(args[1].c_str())) : 32;
         p.nodes_per_det = args.size() > 2 ? std::max(100LL, std::atoll(args[2].c_str())) : 20000;
         p.seed = args.size() > 3 ? std::strtoull(args[3].c_str(), nullptr, 10) : 1;
-        const Action a = choose_action(bv, p);
+        // Ceiling test (never set in play): SB_SEE=plays | bids | hand lets the engine choose knowing
+        // the other side's tiles exactly, in its plays, its bids or both. Everything else is as usual:
+        // the same search, the boneyard's order unknown. Against the ordinary engine this measures the
+        // most that reading the opponent's hand from their bids and plays could win.
+        View seen = bv;
+        if (const char* see = std::getenv("SB_SEE")) {
+            const std::string s = see;
+            const bool bidding = game_.phase() == Phase::Bidding;
+            if (s == "hand" || (s == "plays" && !bidding) || (s == "bids" && bidding)) seen.reveal_opp(game_.hand(1 - bv.me()));
+        }
+        const Action a = choose_action(seen, p);
         return "{\"ok\":true,\"move\":" + q(move_code(bv.layout(), diag_, a)) + "}";
     }
     if (cmd == "undo") {

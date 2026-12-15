@@ -96,6 +96,11 @@ void View::set_position(TileMask my_hand, const Layout& layout, int opp_count, i
     add_group(opp_count, 0);
 }
 
+void View::reveal_opp(TileMask opp_hand) {
+    if (tile_count(opp_hand) != opp_count() || (opp_hand & ~unknown())) fail("view: revealed hand does not fit what I have seen");
+    groups_.assign(1, Group{tile_count(opp_hand), kAllTiles & ~opp_hand});
+}
+
 int View::opp_count() const {
     int n = 0;
     for (const auto& g : groups_) n += g.count;

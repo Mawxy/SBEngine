@@ -688,6 +688,48 @@ static void test_post_by_score() {
     CHECK(SearchParams().post_by_score);
 }
 
+// View::reveal_opp (the ceiling test for reading the opponent's hand): every sampled deal gives the
+// opponent exactly the revealed tiles, and only the boneyard's order still varies.
+static void test_view_reveal_opp() {
+    std::mt19937_64 rng(31);
+    int orders = 0;
+    for (int game = 0; game < 30; ++game) {
+        Game g;
+        View v[2] = {View(0), View(1)};
+        for (auto& x : v) x.new_game();
+        g.new_game(rng);
+        for (int q = 0; q < 2; ++q) v[q].start_hand(g.hand(q), g.to_move());
+        for (int step = 0; g.phase() == Phase::Play && step < 12; ++step) {
+            const auto acts = g.legal_actions();
+            const int w = g.to_move();
+            View seen = v[w];
+            seen.reveal_opp(g.hand(1 - w));
+            CHECK_EQ(seen.opp_count(), tile_count(g.hand(1 - w)));
+            CHECK(seen.legal_actions() == v[w].legal_actions());
+            std::vector<int8_t> first;
+            for (int k = 0; k < 6; ++k) {
+                bool ok = false;
+                const Game d = seen.determinize(rng, &ok);
+                CHECK(ok);
+                CHECK(d.hand(1 - w) == g.hand(1 - w));
+                CHECK(d.hand(w) == g.hand(w));
+                CHECK(d.boneyard_mask() == g.boneyard_mask());
+                Game one = d;
+                if (one.boneyard_size() > 1 && one.legal_actions()[0].kind == Action::Draw) {
+                    one.apply(Action::draw());
+                    first.push_back(static_cast<int8_t>(one.last_drawn()));
+                }
+            }
+            for (size_t k = 1; k < first.size(); ++k) orders += first[k] != first[0];
+            const Action a = acts[rng() % acts.size()];
+            g.apply(a);
+            if (g.phase() != Phase::Play) break;
+            for (int k = 0; k < 2; ++k) v[k].observe(w, a, (k == w && a.kind == Action::Draw) ? g.last_drawn() : -1);
+        }
+    }
+    CHECK(orders > 0);  // the boneyard is still dealt in different orders
+}
+
 static void test_takes_the_win_on_the_table() {
     // 1 chip each, I am jockey and lead. [4-1] and [5-0] score on the first tile and end the game.
     // The search also rates [1-1] a certain win (it finds one in every sampled deal, seeing every
@@ -1914,6 +1956,7 @@ int main() {
     test_search_exact_equity();
     test_search_smoke_equity();
     test_takes_the_win_on_the_table();
+    test_view_reveal_opp();
     test_post_by_score();
     test_plan_without_hidden_tiles();
     test_view_inference();

@@ -1,0 +1,7 @@
+A test build, not a version: the post-by-score build (commit f58db39) plus the ceiling switch, built 2026-12-15.
+With no switch set it plays exactly as versions\v6-post-candidate (checked move for move on the Linux build, 6 games).
+The switch: environment variable SB_SEE=plays, bids or hand lets the program choose knowing the other side's
+tiles exactly (in its plays, its bids, or both); the boneyard's order stays unknown to it. It exists to measure
+the most that reading the opponent's hand could win (desktop\Run-Ceiling-Test.bat). Never use it for real play.
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh. Files: sbcli.exe only.
+Linux build of the same source: unit tests 4,595,535 passed, 0 failed.
