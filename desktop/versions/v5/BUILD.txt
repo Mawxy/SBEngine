@@ -1,0 +1,8 @@
+Flightline version 5, built 2026-12-14 from tag v5 (commit 1cf9af1), nothing else.
+Version 4 with one rule: a play that wins the game on the board right now is taken, at any score and at any
+point in the hand, whatever the search says of the other plays. See VERSIONS.md.
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh.
+Files: sbcli.exe, sbcheck.exe, sbsweep.exe, sbtable.exe, sbbench.exe. The app and sbtrain are not built here.
+The programs report themselves as v5.0. Table9 is compiled in.
+Linux build of the same source: unit tests 4,584,976 passed, 0 failed.
+Never overwrite this folder: a changed engine is a new version in a new folder.
