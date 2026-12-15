@@ -1,0 +1,9 @@
+Flightline version 5 plus the post's worth by the score, built 2026-12-15 from the working tree on top of commit 50c2f2c.
+NOT a version yet: it becomes version 6 only after it has played version 5 (desktop\Run-Duel-v5-v6post.bat).
+The one change in play: equity bids read what the post is worth from a table by the score (src/post_table.h,
+fitted by equity/fit_post_table.py to 193,727 forced-post deals), in place of the correction by the smaller pool.
+With the environment variable SB_POST=knots it plays exactly as version 5 (checked move for move on the Linux build, 6 games).
+The step 2 switch (SB_PLAN) is in this build too, off.
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh.
+Files: sbcli.exe, sbcheck.exe. The programs report themselves as v5.0. Table9 is compiled in.
+Linux build of the same source: unit tests 4,586,174 passed, 0 failed.
