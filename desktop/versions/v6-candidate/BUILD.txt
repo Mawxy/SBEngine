@@ -1,0 +1,8 @@
+Flightline version 5 plus the step 2 switch, built 2026-12-14 from the working tree on top of commit 35f35d4.
+NOT a version yet: it becomes version 6 only if it beats version 5 (desktop\Run-Duel-Plan.bat).
+With no switch set it plays exactly as version 5 (checked move for move on the Linux build, 6 games).
+The switch: environment variable SB_PLAN=1 makes play decisions plan my next play without the hidden tiles
+(SearchParams::plan_depth in src/search.h). SB_PLAN_GROUP, SB_PLAN_NODES, SB_PLAN_MARGIN are its other settings.
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh.
+Files: sbcli.exe only. The program reports itself as v5.0. Table9 is compiled in.
+Linux build of the same source: unit tests 4,586,188 passed, 0 failed.

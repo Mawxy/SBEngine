@@ -5,6 +5,11 @@
 //   node arena/version_duel.mjs --a PATH --b PATH [--a-name v2] [--b-name v3] [--models DIR]
 //                               [--bot N+] [--games 10000] [--dets 64] [--nodes 20000]
 //                               [--workers N] [--seed 1] [--dir duel-v2-v3]
+//                               [--a-dets N] [--a-nodes N] [--b-dets N] [--b-nodes N]
+//                               [--a-bid-dets N] [--a-bid-nodes N] [--b-bid-dets N] [--b-bid-nodes N]
+//                               [--a-env NAME=VALUE,NAME=VALUE] [--b-env ...]
+// A side's bid size is its search size unless given: with the same bid size on both sides and
+// different search sizes, only the play decisions differ.
 //
 // --a, --b   the two sbcli programs. A is the older version, B the newer: the report is B's result.
 // --bot      which Flightline both sides are: N- (no trained networks), N (trained, by chips),
@@ -42,14 +47,25 @@ const cfg = {
   dets: +(args.dets ?? 64), nodes: +(args.nodes ?? 20000), seed: +(args.seed ?? 1),
   workers: +(args.workers ?? Math.max(1, os.cpus().length - 1)),
 };
+// One side on other settings than the other (the same program can then play itself): its own
+// search size, and environment variables for its program (the engine's switches, e.g. SB_PLAN=1).
+const envOf = (s) => Object.fromEntries((s || "").split(",").filter(Boolean).map((kv) => { const i = kv.indexOf("="); return [kv.slice(0, i), kv.slice(i + 1)]; }));
+const sideOf = (k) => {
+  const dets = +(args[k + "-dets"] ?? cfg.dets), nodes = +(args[k + "-nodes"] ?? cfg.nodes);
+  return { dets, nodes, bidDets: +(args[k + "-bid-dets"] ?? dets), bidNodes: +(args[k + "-bid-nodes"] ?? nodes), env: envOf(args[k + "-env"]), envText: args[k + "-env"] || "" };
+};
+cfg.side = { a: sideOf("a"), b: sideOf("b") };
+const sideText = (k) => { const x = cfg.side[k]; return `${x.dets}x${x.nodes}${x.bidDets !== x.dets || x.bidNodes !== x.nodes ? ` (bids ${x.bidDets}x${x.bidNodes})` : ""}${x.envText ? " " + x.envText : ""}`; };
+const sideLong = (k) => { const x = cfg.side[k]; return `${x.dets} deals x ${x.nodes} nodes${x.bidDets !== x.dets || x.bidNodes !== x.nodes ? ` (bids: ${x.bidDets} x ${x.bidNodes})` : ""}${x.envText ? " with " + x.envText : ""}`; };
+cfg.uneven = sideText("a") !== sideText("b") || sideText("a") !== `${cfg.dets}x${cfg.nodes}`;
 cfg.dir = args.dir ?? `duel-${cfg.aName}-${cfg.bName}`;
 
 if (args.worker) await workerMain(); else await masterMain();
 
 // ---------------------------------------------------------------- worker: plays the games it is sent
-function startEngine(exe, label) {
-  const proc = spawn(exe, [...(cfg.models && cfg.bot !== "N-" ? [cfg.models] : []), "--bot", cfg.bot], { env: { ...process.env, SB_THREADS: "1" }, stdio: ["pipe", "pipe", "pipe"] });
-  const E = { label, models: "none (untrained)", id: "" };
+function startEngine(exe, label, side) {
+  const proc = spawn(exe, [...(cfg.models && cfg.bot !== "N-" ? [cfg.models] : []), "--bot", cfg.bot], { env: { ...process.env, SB_THREADS: "1", ...side.env }, stdio: ["pipe", "pipe", "pipe"] });
+  const E = { label, side, models: "none (untrained)", id: "" };
   let errBuf = "";
   proc.stderr.on("data", (d) => { errBuf += d; const m = /Engine models: (.*)\r?\n/.exec(errBuf); if (m) E.models = m[1]; });
   proc.on("error", (e) => { process.send({ type: "fatal", error: `${label}: cannot start ${exe}: ${e.message}` }); process.exit(1); });
@@ -63,7 +79,7 @@ function startEngine(exe, label) {
 const key = (S) => [S.phase, S.toMove, (S.pools || []).join("-"), S.handNumber, S.winner, (S.history || []).length].join("|");
 
 async function workerMain() {
-  const A = startEngine(cfg.a, cfg.aName), B = startEngine(cfg.b, cfg.bName);
+  const A = startEngine(cfg.a, cfg.aName, cfg.side.a), B = startEngine(cfg.b, cfg.bName, cfg.side.b);
   for (const E of [A, B]) {
     await E.cmd("log");  // wait for the engine (and its models) to load
     const id = await E.cmd("id");
@@ -85,19 +101,23 @@ async function workerMain() {
       let S = await both(`arena ${cfg.seed * 100003 + Math.floor(g / 2)}`);
       let start = [30, 30];
       const handNet = [];
+      const think = { a: 0, b: 0 }, asked = { a: 0, b: 0 };  // seconds spent on play decisions, and how many, by side
       const net = (P) => (P[bSeat - 1] - start[bSeat - 1]) - (P[2 - bSeat] - start[2 - bSeat]);
       for (let guard = 0; S.phase !== "gameover"; guard++) {
         if (guard > 5000) throw new Error("game did not end");
         if (S.phase === "handover") { handNet.push(net(S.pools)); start = S.pools.slice(); S = await both("next"); continue; }
         const mover = S.toMove === bSeat ? B : A;
-        const r = await mover.cmd(`botchoice ${cfg.dets} ${cfg.nodes} ${g * 1000 + S.history.length}`);
+        const tm = Date.now();
+        const bid = S.phase === "bidding";
+        const r = await mover.cmd(`botchoice ${bid ? mover.side.bidDets : mover.side.dets} ${bid ? mover.side.bidNodes : mover.side.nodes} ${g * 1000 + S.history.length}`);
+        if (!bid) { think[mover === B ? "b" : "a"] += (Date.now() - tm) / 1000; asked[mover === B ? "b" : "a"]++; }
         if (!r.ok) throw new Error(`botchoice (${mover.label}): ${r.error}`);
         S = await both(`move ${r.move}`);
       }
       handNet.push(net(S.pools));
       const record = (await A.cmd("record")).text, legacy = (await A.cmd("record legacy")).text;
       if ((await B.cmd("record legacy")).text !== legacy) throw new Error("the two builds wrote different records of the same game");
-      process.send({ type: "result", g, bSeat, record, legacy, won: S.winner === bSeat ? 1 : 0, hands: S.handNumber, pools: S.pools, handNet, sec: (Date.now() - t0) / 1000 });
+      process.send({ type: "result", g, bSeat, record, legacy, won: S.winner === bSeat ? 1 : 0, hands: S.handNumber, pools: S.pools, handNet, sec: (Date.now() - t0) / 1000, think, asked });
     } catch (e) {
       process.send({ type: "error", g, error: String(e && e.message || e) });
     }
@@ -110,8 +130,8 @@ async function masterMain() {
   for (const p of [cfg.a, cfg.b]) if (!fs.existsSync(p)) { console.error(`not found: ${p}`); process.exit(1); }
   fs.mkdirSync(cfg.dir, { recursive: true });
   const csv = path.join(cfg.dir, "games.csv"), sbg = path.join(cfg.dir, "games.sbg"), hcsv = path.join(cfg.dir, "hands.csv");
-  const settings = `# ${cfg.aName} (${cfg.a}) against ${cfg.bName} (${cfg.b}), bot ${cfg.bot}, ${cfg.dets}x${cfg.nodes}, models ${cfg.models || "none"}, seed ${cfg.seed}`;
-  const header = "game,b_seat,b_won,hands,pool_b,pool_a,net_chips_b,hand_nets_b,seconds";
+  const settings = `# ${cfg.aName} (${cfg.a}) against ${cfg.bName} (${cfg.b}), bot ${cfg.bot}, ${cfg.uneven ? `${cfg.aName} ${sideText("a")}, ${cfg.bName} ${sideText("b")}` : `${cfg.dets}x${cfg.nodes}`}, models ${cfg.models || "none"}, seed ${cfg.seed}`;
+  const header = "game,b_seat,b_won,hands,pool_b,pool_a,net_chips_b,hand_nets_b,seconds,think_a,think_b,asked_a,asked_b";
   const rows = [];
   if (fs.existsSync(csv)) {
     const lines = fs.readFileSync(csv, "utf8").split(/\r?\n/);
@@ -119,7 +139,8 @@ async function masterMain() {
     for (const line of lines.slice(2)) {
       if (!line.trim()) continue;
       const c = line.split(",");
-      rows.push({ g: +c[0], bSeat: +c[1], won: +c[2], hands: +c[3], pools: +c[1] === 1 ? [+c[4], +c[5]] : [+c[5], +c[4]], handNet: c[7].split(";").map(Number), sec: +c[8] });
+      rows.push({ g: +c[0], bSeat: +c[1], won: +c[2], hands: +c[3], pools: +c[1] === 1 ? [+c[4], +c[5]] : [+c[5], +c[4]], handNet: c[7].split(";").map(Number), sec: +c[8],
+                  think: { a: +(c[9] || 0), b: +(c[10] || 0) }, asked: { a: +(c[11] || 0), b: +(c[12] || 0) } });
     }
   } else fs.writeFileSync(csv, settings + "\n" + header + "\n");
   if (!fs.existsSync(hcsv)) fs.writeFileSync(hcsv, "game,hand,b_seat,type,jockey,bids,high_bidder,high_bid,price_paid,leader,lead_tile,end,hand1,hand2,pools_after,won1,won2,b_net\n");
@@ -145,7 +166,7 @@ async function masterMain() {
         saveRecord(m);
         rows.push(m);
         const pb = m.pools[m.bSeat - 1], pa = m.pools[2 - m.bSeat];
-        fs.appendFileSync(csv, [m.g, m.bSeat, m.won, m.hands, pb, pa, pb - pa, m.handNet.join(";"), m.sec.toFixed(1)].join(",") + "\n");
+        fs.appendFileSync(csv, [m.g, m.bSeat, m.won, m.hands, pb, pa, pb - pa, m.handNet.join(";"), m.sec.toFixed(1), m.think.a.toFixed(2), m.think.b.toFixed(2), m.asked.a, m.asked.b].join(",") + "\n");
         const w = rows.reduce((a, r) => a + r.won, 0);
         console.log(`game ${m.g + 1}: ${m.won ? cfg.bName : cfg.aName} wins (${cfg.bName} in seat ${m.bSeat}), ${m.hands} hands, ${m.sec.toFixed(0)} s   [${cfg.bName} ${w}-${rows.length - w}, ${(100 * w / rows.length).toFixed(1)}%]`);
         if (rows.length % 10 === 0 || !queue.length) writeReport();
@@ -239,6 +260,12 @@ async function masterMain() {
     const mean = hn.reduce((a, b) => a + b, 0) / hn.length;
     const sd = Math.sqrt(hn.reduce((a, b) => a + (b - mean) ** 2, 0) / hn.length);
     const avgSec = rows.reduce((a, r) => a + r.sec, 0) / n;
+    // Time each side spent on its play decisions (draws and passes included), where the games recorded it.
+    const tk = { a: 0, b: 0 }, ak = { a: 0, b: 0 };
+    for (const r of rows) if (r.asked && r.asked.a && r.asked.b) for (const k of ["a", "b"]) { tk[k] += r.think[k]; ak[k] += r.asked[k]; }
+    const thinkLine = ak.a && ak.b
+      ? `Time to choose a play, average per turn (forced ones included): ${cfg.aName} ${(1000 * tk.a / ak.a).toFixed(0)} ms, ${cfg.bName} ${(1000 * tk.b / ak.b).toFixed(0)} ms (${cfg.bName} took ${(tk.b / ak.b / (tk.a / ak.a)).toFixed(2)} times as long).`
+      : "";
     const hrs = (Date.now() - tSession) / 3.6e6, rate = (n - doneAtStart) / Math.max(hrs, 1e-9), left = cfg.games - n;
     const lines = [
       `# Flightline ${cfg.bName} against ${cfg.aName}`,
@@ -254,9 +281,12 @@ async function masterMain() {
       `- Net chips per hand for ${cfg.bName}: ${mean >= 0 ? "+" : ""}${mean.toFixed(2)} (se ${(sd / Math.sqrt(hn.length)).toFixed(2)}, ${hn.length} hands, ${(hn.length / n).toFixed(1)} per game).`,
       `- Games thrown out on errors this session: ${errors}.`,
       "",
-      `Settings: both sides Flightline ${cfg.bot}, ${cfg.dets} deals x ${cfg.nodes} nodes, 1 thread per program, models ${cfg.models || "none"}, seed ${cfg.seed}, ${cfg.workers} games at a time.`,
+      cfg.uneven
+        ? `Settings: both sides Flightline ${cfg.bot}; ${cfg.aName} ${sideLong("a")}; ${cfg.bName} ${sideLong("b")}; 1 thread per program, models ${cfg.models || "none"}, seed ${cfg.seed}, ${cfg.workers} games at a time.`
+        : `Settings: both sides Flightline ${cfg.bot}, ${cfg.dets} deals x ${cfg.nodes} nodes, 1 thread per program, models ${cfg.models || "none"}, seed ${cfg.seed}, ${cfg.workers} games at a time.`,
       ids ? `${cfg.aName}: ${cfg.a}, ${ids.a.id} [${ids.a.models}]. ${cfg.bName}: ${cfg.b}, ${ids.b.id} [${ids.b.models}].` : `${cfg.aName}: ${cfg.a}. ${cfg.bName}: ${cfg.b}.`,
       "",
+      ...(thinkLine ? [thinkLine, ""] : []),
       `Average ${avgSec.toFixed(0)} s per game.` + (n > doneAtStart && left > 0 ? ` This session: ${rate.toFixed(0)} games per hour, about ${(left / rate).toFixed(1)} h to go.` : ""),
       "",
     ];
