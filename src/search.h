@@ -39,7 +39,10 @@ namespace sb {
 //                                                            (SearchParams::plan_depth; default 0, off)
 //   SB_PLAN_GROUP=<deals>, SB_PLAN_NODES=<nodes>, SB_PLAN_MARGIN=<points or "all">
 //                                                            its other settings (SearchParams)
+//   SB_POST=knots                                           bids value the post with the correction used
+//                                                            up to version 5 (SearchParams::post_by_score off)
 struct SearchDefaults {
+    bool post_by_score = true;
     double solve_first_factor = 4.0;
     int solve_first_tiles = 27;
     bool play_chance_draws = true;
@@ -84,6 +87,12 @@ struct SearchParams {
     // (the worth of the hand with and without the lead does not change as the bids go up). False:
     // every bid decision samples and searches again, as before 2026-12-11.
     bool reuse_bid_search = true;
+    // Equity bids: what the post is worth is read from a table by the score (my pool, their pool)
+    // fitted to forced-post hands (post_table.h), a + b x the search's own estimate. False: the
+    // correction of versions 2 to 5, a and b by the smaller pool only. The table is closer where
+    // the old one was off (it used 70.6 points at 1-1 against an actual 83.5, and too much at most
+    // scores with both pools under 6), and it trusts the hand in front of it a little less.
+    bool post_by_score = search_defaults().post_by_score;
     // Learned models (defaults: whatever the front end loaded; see models.h).
     const Mlp* bid_model = models().bid;    // replaces the calibrated PIMC lead value
     const Mlp* info_model = models().info;  // blended into root move values

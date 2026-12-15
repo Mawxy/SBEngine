@@ -11,6 +11,7 @@
 #include <sstream>
 
 #include "../src/met.h"
+#include "../src/post_table.h"
 #include "../src/search.h"
 #include "../src/session.h"
 
@@ -628,6 +629,63 @@ static void test_plan_without_hidden_tiles() {
     CHECK(drops > 10);  // and it does bite: some plays are worth less once I cannot peek
     // Off (the default) nothing is planned.
     CHECK_EQ(SearchParams().plan_depth, 0);
+}
+
+// Equity bids take the post's worth from the table by the score (SearchParams::post_by_score):
+// a + b x the search's own estimate, a and b for (my pool, their pool), straight lines between the
+// grid's pools. Each player of a score has their own line.
+static void test_post_by_score() {
+    const auto place = [](int pool) {
+        for (int i = 0; i < kPostGrid; ++i)
+            if (kPostPools[i] == pool) return i;
+        return -1;
+    };
+    struct Case {
+        int mine, theirs;
+    };
+    std::mt19937_64 rng(77);
+    int moved = 0;
+    for (const Case c : {Case{3, 5}, Case{5, 3}, Case{1, 1}, Case{30, 30}, Case{7, 9}, Case{2, 22}}) {
+        Game g;
+        g.set_pools(c.theirs, c.mine);  // seat 0 is the jockey; I am the challenger in seat 1 and bid first
+        g.set_jockey(0);
+        std::array<int8_t, kNumTiles> o;
+        std::iota(o.begin(), o.end(), int8_t{0});
+        portable_shuffle(o.data(), kNumTiles, rng);
+        g.deal(o);
+        View v(1);
+        v.new_game();
+        v.set_jockey(0);
+        v.set_pools(c.theirs, c.mine);
+        v.start_hand(g.hand(1), -1);
+        SearchParams p;
+        p.determinizations = 8;
+        p.nodes_per_det = 2000;
+        p.equity = true;
+        p.reuse_bid_search = false;
+        const BidEval e = analyze_bid(v, p);
+        double a, b;
+        if (c.mine == 7) {  // halfway between 6 and 8, and their 9 halfway between 8 and 10
+            const int i = place(6), j = place(8);
+            a = (kPostA[i][j] + kPostA[i][j + 1] + kPostA[i + 1][j] + kPostA[i + 1][j + 1]) / 4;
+            b = (kPostB[i][j] + kPostB[i][j + 1] + kPostB[i + 1][j] + kPostB[i + 1][j + 1]) / 4;
+        } else if (c.theirs == 22) {  // their 22: two fifths of the way from 20 to 25
+            const int i = place(2), j = place(20);
+            a = 0.6 * kPostA[i][j] + 0.4 * kPostA[i][j + 1];
+            b = 0.6 * kPostB[i][j] + 0.4 * kPostB[i][j + 1];
+        } else {
+            a = kPostA[place(c.mine)][place(c.theirs)];
+            b = kPostB[place(c.mine)][place(c.theirs)];
+        }
+        CHECK(std::fabs(e.lead_value - (a + b * e.raw_lead_value)) < 1e-6);
+        SearchParams old = p;
+        old.post_by_score = false;  // the correction of versions 2 to 5: the same search, another line
+        const BidEval k = analyze_bid(v, old);
+        CHECK(k.raw_lead_value == e.raw_lead_value);
+        moved += std::fabs(k.lead_value - e.lead_value) > 1e-6;
+    }
+    CHECK(moved >= 4);
+    CHECK(SearchParams().post_by_score);
 }
 
 static void test_takes_the_win_on_the_table() {
@@ -1856,6 +1914,7 @@ int main() {
     test_search_exact_equity();
     test_search_smoke_equity();
     test_takes_the_win_on_the_table();
+    test_post_by_score();
     test_plan_without_hidden_tiles();
     test_view_inference();
     test_search_exact();

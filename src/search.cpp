@@ -13,6 +13,7 @@
 #include <map>
 #include "fail.h"
 #include "met.h"
+#include "post_table.h"
 
 namespace sb {
 
@@ -71,6 +72,7 @@ SearchDefaults& search_defaults() {
         }
         if (const char* s = std::getenv("SB_SOLVE_TILES"))
             if (const int t = std::atoi(s); t > 0) x.solve_first_tiles = std::min(t, kNumTiles);
+        if (const char* s = std::getenv("SB_POST")) x.post_by_score = std::string(s) != "knots";
         if (const char* s = std::getenv("SB_PLAN")) x.plan_depth = std::max(0, std::atoi(s));
         if (const char* s = std::getenv("SB_PLAN_GROUP")) x.plan_group = std::max(1, std::atoi(s));
         if (const char* s = std::getenv("SB_PLAN_NODES")) x.plan_nodes = std::max(0ll, std::atoll(s));
@@ -1040,6 +1042,30 @@ double post_calibration(int lo, int hi, double raw) {
     if (a > 0 && hi > lo && lo > 0) a *= static_cast<double>(lo) / hi;
     return a + b * raw;
 }
+
+// The same by the whole score: a and b for (my pool, their pool) from post_table.h, straight lines
+// between the grid's pools in both directions. Fitted 2026-12-15 to 193,727 forced-post deals played
+// by version 4 at 91 scores (equity/fit_post_table.py). On deals held out of the fit its squared error
+// is lower than the knots' by 11.3 (se 0.6), and by 38 (se 2.3) where both pools are 6 or less. The
+// two players of one score have their own lines: the short stack's estimate and the big stack's do
+// not stand to the truth in the same way.
+double post_by_score(int mine, int theirs, double raw) {
+    struct At {
+        int i;
+        double t;
+    };
+    const auto at = [](int pool) {
+        const int x = std::clamp(pool, kPostPools[0], kPostPools[kPostGrid - 1]);
+        for (int i = 1; i < kPostGrid; ++i)
+            if (x <= kPostPools[i]) return At{i - 1, static_cast<double>(x - kPostPools[i - 1]) / (kPostPools[i] - kPostPools[i - 1])};
+        return At{kPostGrid - 2, 1.0};
+    };
+    const At m = at(mine), o = at(theirs);
+    const auto mix = [&](const double (&T)[kPostGrid][kPostGrid]) {
+        return (1 - m.t) * ((1 - o.t) * T[m.i][o.i] + o.t * T[m.i][o.i + 1]) + m.t * ((1 - o.t) * T[m.i + 1][o.i] + o.t * T[m.i + 1][o.i + 1]);
+    };
+    return mix(kPostA) + mix(kPostB) * raw;
+}
 }  // namespace
 
 namespace {
@@ -1295,8 +1321,10 @@ BidEval analyze_bid(const View& v, const SearchParams& p_in, SearchStats* stats)
         // knots refitted, and the constant scaled by smaller pool / bigger pool.
         // (The learned chip model is not used here: chips times a local slope misjudges the post late
         // in the game, e.g. at 2-2 it gave 24 points against an actual 55.)
-        const double target =
-            post_calibration(std::min(v.pool(me), v.pool(opp)), std::max(v.pool(me), v.pool(opp)), gap0);
+        // Since 2026-12-15 the line is read by the whole score (post_by_score); the knots are the switch's other side.
+        const double target = p.post_by_score
+                                  ? post_by_score(v.pool(me), v.pool(opp), gap0)
+                                  : post_calibration(std::min(v.pool(me), v.pool(opp)), std::max(v.pool(me), v.pool(opp)), gap0);
         const double shift = (gap0 - target) / 2;
         // Quick: the price taken off the pools where the unpaid line ended.
         const auto quick_win = [&, best_i](int c) {
