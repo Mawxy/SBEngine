@@ -558,6 +558,78 @@ static void test_search_smoke() {
     CHECK(be.suggestion.kind == Action::Bid);
 }
 
+// Planning without the hidden tiles (SearchParams::plan_depth). Two things that must hold whatever
+// the position, on hands near their end where every search is exact:
+//   - when nothing is hidden (the boneyard is empty, so the unseen tiles are all the opponent's),
+//     every sampled deal is the real one and the planned values are the usual values exactly;
+//   - when tiles are hidden, holding my next play to one play for all the deals I could not tell
+//     apart can only cost: no play may come out worth more than its usual value.
+static void test_plan_without_hidden_tiles() {
+    std::mt19937_64 rng(2026);
+    int open_pos = 0, hidden_pos = 0, drops = 0;
+    for (int game = 0; game < 100000 && (open_pos < 20 || hidden_pos < 50); ++game) {
+        Game g;
+        View v[2] = {View(0), View(1)};
+        for (auto& x : v) x.new_game();
+        g.set_pools(1 + int(rng() % 30), 1 + int(rng() % 30));
+        g.set_jockey(int(rng() % 2));
+        std::array<int8_t, kNumTiles> o;
+        std::iota(o.begin(), o.end(), int8_t{0});
+        portable_shuffle(o.data(), kNumTiles, rng);
+        g.deal(o);
+        for (int q = 0; q < 2; ++q) {
+            v[q].set_jockey(g.jockey());
+            v[q].set_pools(g.pool(0), g.pool(1));
+            v[q].start_hand(g.hand(q), g.to_move());
+        }
+        while (g.phase() == Phase::Bidding || g.phase() == Phase::Play) {
+            const auto acts = g.legal_actions();
+            const int w = g.to_move();
+            const int left = tile_count(g.hand(0)) + tile_count(g.hand(1)) + g.boneyard_size();
+            const bool open = g.boneyard_size() == 0;
+            if (g.phase() == Phase::Play && acts.size() >= 2 &&
+                (open ? open_pos < 20 : left <= 9 && hidden_pos < 50 && rng() % 3 == 0)) {
+                for (int equity = 0; equity < 2; ++equity) {
+                    SearchParams p;
+                    p.determinizations = 16;
+                    p.nodes_per_det = 2'000'000;
+                    p.equity = equity != 0;
+                    p.info_model = nullptr;
+                    p.play_chance_draws = open && rng() % 2;  // hidden tiles: each deal's own draw order, so each deal's value is one line's
+                    p.seed = rng();
+                    const auto usual = analyze_moves(v[w], p);
+                    for (int depth = 1; depth <= 2; ++depth) {
+                        SearchParams q = p;
+                        q.plan_depth = depth;
+                        q.plan_margin = -1;  // every play worked out
+                        q.plan_group = open ? 3 : 8;
+                        SearchStats st;
+                        const auto planned = analyze_moves(v[w], q, &st);
+                        CHECK_EQ(planned.size(), usual.size());
+                        CHECK_EQ(size_t(st.plan_plays), usual.size());
+                        for (const auto& a : usual)
+                            for (const auto& b : planned)
+                                if (a.action == b.action) {
+                                    if (open) CHECK(std::fabs(a.ev - b.ev) < 1e-9);
+                                    else CHECK(b.ev < a.ev + 1e-9);
+                                    if (!open && b.ev < a.ev - 1e-9) ++drops;
+                                }
+                    }
+                }
+                ++(open ? open_pos : hidden_pos);
+            }
+            const Action a = g.phase() == Phase::Bidding ? acts[0] : acts[rng() % acts.size()];
+            g.apply(a);
+            for (int k = 0; k < 2; ++k) v[k].observe(w, a, (k == w && a.kind == Action::Draw) ? g.last_drawn() : -1);
+        }
+    }
+    CHECK_EQ(open_pos, 20);
+    CHECK_EQ(hidden_pos, 50);
+    CHECK(drops > 10);  // and it does bite: some plays are worth less once I cannot peek
+    // Off (the default) nothing is planned.
+    CHECK_EQ(SearchParams().plan_depth, 0);
+}
+
 static void test_takes_the_win_on_the_table() {
     // 1 chip each, I am jockey and lead. [4-1] and [5-0] score on the first tile and end the game.
     // The search also rates [1-1] a certain win (it finds one in every sampled deal, seeing every
@@ -1784,6 +1856,7 @@ int main() {
     test_search_exact_equity();
     test_search_smoke_equity();
     test_takes_the_win_on_the_table();
+    test_plan_without_hidden_tiles();
     test_view_inference();
     test_search_exact();
     test_search_smoke();

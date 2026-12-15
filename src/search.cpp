@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <limits>
+#include <string>
 #include <map>
 #include "fail.h"
 #include "met.h"
@@ -69,6 +71,10 @@ SearchDefaults& search_defaults() {
         }
         if (const char* s = std::getenv("SB_SOLVE_TILES"))
             if (const int t = std::atoi(s); t > 0) x.solve_first_tiles = std::min(t, kNumTiles);
+        if (const char* s = std::getenv("SB_PLAN")) x.plan_depth = std::max(0, std::atoi(s));
+        if (const char* s = std::getenv("SB_PLAN_GROUP")) x.plan_group = std::max(1, std::atoi(s));
+        if (const char* s = std::getenv("SB_PLAN_NODES")) x.plan_nodes = std::max(0ll, std::atoll(s));
+        if (const char* s = std::getenv("SB_PLAN_MARGIN")) x.plan_margin = std::string(s) == "all" ? -1.0 : std::atof(s);
         return x;
     }();
     return d;
@@ -751,6 +757,179 @@ std::mt19937_64 det_rng(const SearchParams& p, int d) { return std::mt19937_64(m
 
 // True when this play scores enough on the board to end the game in my favour right now, whatever
 // the hidden tiles are. (A win that needs the count of the opponent's remaining tiles is not one.)
+
+// ---- Planning without the hidden tiles (SearchParams::plan_depth) ----
+namespace {
+// Where one sampled deal stands when I next have a choice after a play of mine (or when the hand
+// ended first), and what I would have seen on the way.
+struct PlanNode {
+    Game g;
+    View v{0};
+    std::string seen;   // the opponent's draws, passes and plays, and my own forced draws
+    int value = 0;      // centi: gained on the way, plus the finished hand's value if it ended
+    bool ended = false;
+    bool keep = false;  // the view and the deal fell out of step: this deal keeps its usual value
+};
+
+uint64_t plan_hash(const std::string& s, uint64_t h) {
+    for (const char c : s) h = (h ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
+    return mix64(h);
+}
+
+template <class F>
+void plan_jobs(const SearchParams& p, size_t count, SearchStats& st, F&& f) {
+    if (count == 0) return;
+    SearchParams q = p;
+    q.determinizations = static_cast<int>(count);
+    if (p.plan_nodes > 0) q.nodes_per_det = p.plan_nodes;
+    const SearchStats s = run_dets(q, [&](int j, Searcher& sr, DetResult&) { f(static_cast<size_t>(j), sr); });
+    st.nodes += s.nodes;
+}
+
+// val[w][i] comes in as the usual value (centi, for me, from here on) of my action i in deal w,
+// every deal searched with all tiles in view. Goes out with the plays worked out replaced by their
+// value when my next `depth` plays have to be chosen without the hidden tiles.
+void plan_refine(const View& v, const std::vector<Game>& worlds, const std::vector<Action>& acts,
+                 std::vector<std::vector<int>>& val, const SearchParams& p, int depth, uint64_t seed, SearchStats& st,
+                 bool top) {
+    const size_t W = worlds.size(), n = acts.size();
+    if (depth <= 0 || n < 2 || W == 0) return;
+    const int me = v.me();
+    std::vector<int64_t> usual(n, 0);
+    for (size_t w = 0; w < W; ++w)
+        for (size_t i = 0; i < n; ++i) usual[i] += val[w][i];
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return usual[a] > usual[b]; });
+    const double unit = 100.0;  // search units per chip, and per equity point
+    const int64_t margin = p.plan_margin < 0 ? -1 : static_cast<int64_t>(std::llround(p.plan_margin * unit * static_cast<double>(W)));
+
+    std::vector<char> done(n, 0);
+    int64_t best = std::numeric_limits<int64_t>::min();
+    int64_t drop_sum = 0;
+    int worked = 0;
+    std::vector<PlanNode> nodes(W);
+    std::vector<int> fresh(W);
+    for (const size_t i : order) {
+        if (margin >= 0 && best != std::numeric_limits<int64_t>::min() && usual[i] < best - margin) break;
+        // Every deal: my play, then on to my next choice. Forced steps are just made; where the
+        // opponent has a choice they make their best reply in that deal, as the search has them do.
+        plan_jobs(p, W, st, [&](size_t w, Searcher& s) {
+            PlanNode& nd = nodes[w];
+            nd.seen.clear();
+            Game c = worlds[w];
+            View vw = v;
+            bool live = true, keep = false;
+            std::vector<Action> moves;
+            std::vector<int> vals;
+            auto step = [&](const Action& m) {
+                const int who = c.to_move();
+                c.apply(m);
+                if (c.phase() != Phase::Play) {
+                    live = false;
+                    return;
+                }
+                vw.observe(who, m, who == me && m.kind == Action::Draw ? c.last_drawn() : -1);
+                nd.seen.push_back(static_cast<char>((who == me ? 'a' : 'A') + m.kind));
+                if (m.kind == Action::Play) {
+                    nd.seen.push_back(static_cast<char>('0' + m.tile));
+                    nd.seen.push_back(static_cast<char>('0' + m.target));
+                } else if (m.kind == Action::Draw && who == me) {
+                    nd.seen.push_back(static_cast<char>('0' + c.last_drawn()));
+                }
+                if (vw.phase() != Phase::Play || vw.to_move() != c.to_move()) keep = true;
+            };
+            step(acts[i]);
+            while (live && !keep) {
+                c.legal_actions(moves);
+                if (moves.empty()) {
+                    keep = true;
+                    break;
+                }
+                if (c.to_move() == me) {
+                    if (moves.size() >= 2) break;
+                    step(moves[0]);
+                } else if (moves.size() == 1) {
+                    step(moves[0]);
+                } else {
+                    s.root_values(c, moves, vals);
+                    size_t b = 0;
+                    for (size_t k = 1; k < moves.size(); ++k)
+                        if (vals[k] > vals[b]) b = k;
+                    step(moves[b]);
+                }
+            }
+            nd.keep = keep;
+            nd.ended = !live;
+            nd.value = s.path_gain(worlds[w], c, me) + (live ? 0 : s.end_value(c, me));
+            nd.g = c;
+            nd.v = vw;
+        });
+        st.plan_searches += static_cast<int>(W);
+
+        std::map<std::string, std::vector<size_t>> groups;
+        for (size_t w = 0; w < W; ++w) {
+            if (nodes[w].keep) fresh[w] = val[w][i];
+            else if (nodes[w].ended) fresh[w] = nodes[w].value;
+            else groups[nodes[w].seen].push_back(w);
+        }
+        for (const auto& [seen, members] : groups) {
+            const View& gv = nodes[members[0]].v;
+            const std::vector<Action> gacts = nodes[members[0]].g.legal_actions();
+            std::vector<Game> gw;
+            for (const size_t w : members) gw.push_back(nodes[w].g);
+            // Too few deals to choose a play for all the deals that would look like this: add more.
+            const uint64_t gseed = plan_hash(seen, mix64(seed + 0x9E3779B97F4A7C15ull * (i + 1)));
+            for (int j = 0, tries = 0; static_cast<int>(gw.size()) < p.plan_group && tries < 4 * p.plan_group; ++j, ++tries) {
+                std::mt19937_64 rng(mix64(gseed + static_cast<uint64_t>(j)));
+                Game g = gv.determinize(rng);
+                if (g.phase() == Phase::Play && g.to_move() == me && g.legal_actions() == gacts) gw.push_back(std::move(g));
+            }
+            std::vector<std::vector<int>> gval(gw.size());
+            std::vector<char> bad(gw.size(), 0);
+            plan_jobs(p, gw.size(), st, [&](size_t u, Searcher& s) {
+                if (u < members.size() && gw[u].legal_actions() != gacts) {
+                    bad[u] = 1;  // cannot happen for deals with the same history; never trust it blindly
+                    gval[u].assign(gacts.size(), 0);
+                    return;
+                }
+                s.root_values(gw[u], gacts, gval[u]);
+            });
+            st.plan_searches += static_cast<int>(gw.size());
+            ++st.plan_groups;
+            if (depth > 1) plan_refine(gv, gw, gacts, gval, p, depth - 1, gseed, st, false);
+            std::vector<int64_t> sum(gacts.size(), 0);
+            for (size_t u = 0; u < gw.size(); ++u)
+                if (!bad[u])
+                    for (size_t b = 0; b < gacts.size(); ++b) sum[b] += gval[u][b];
+            const size_t pick = static_cast<size_t>(std::max_element(sum.begin(), sum.end()) - sum.begin());
+            for (size_t u = 0; u < members.size(); ++u) {
+                const size_t w = members[u];
+                fresh[w] = bad[u] ? val[w][i] : nodes[w].value + gval[u][pick];
+            }
+        }
+        int64_t now = 0;
+        for (size_t w = 0; w < W; ++w) {
+            val[w][i] = fresh[w];
+            now += fresh[w];
+        }
+        done[i] = 1;
+        ++worked;
+        drop_sum += usual[i] - now;
+        best = std::max(best, now);
+    }
+    // The plays not worked out: lowered by what the others lost on average.
+    const int drop = worked ? static_cast<int>(std::max<int64_t>(0, drop_sum) / (static_cast<int64_t>(worked) * static_cast<int64_t>(W))) : 0;
+    for (size_t i = 0; i < n; ++i)
+        if (!done[i])
+            for (size_t w = 0; w < W; ++w) val[w][i] -= drop;
+    if (top) {
+        st.plan_plays = worked;
+        st.plan_drop = worked ? static_cast<double>(drop_sum) / (static_cast<double>(worked) * static_cast<double>(W) * unit) : 0;
+    }
+}
+}  // namespace
+
 static bool wins_now(const View& v, const Action& a) {
     if (a.kind != Action::Play) return false;
     View after = v;
@@ -769,6 +948,8 @@ std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p_in, Sea
     std::vector<int8_t> oc(static_cast<size_t>(D) * n);  // [d * n + i]
     std::vector<float> ge(static_cast<size_t>(D) * n);
     const int me = v.me();
+    const bool plan = p.plan_depth > 0 && n >= 2;
+    std::vector<Game> worlds(plan ? D : 0);
 
     SearchStats st = run_dets(p, [&](int d, Searcher& s, DetResult& r) {
         std::mt19937_64 rng = det_rng(p, d);
@@ -783,7 +964,9 @@ std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p_in, Sea
             c.apply(acts[i]);
             oc[d * n + i] = s.follow_line(c, me, &ge[d * n + i]);
         }
+        if (plan) worlds[d] = g;
     });
+    if (plan) plan_refine(v, worlds, root, per, p, p.plan_depth, mix64(p.seed ^ 0x91A2ull), st, true);
 
     std::vector<MoveEval> out(n);
     for (size_t i = 0; i < n; ++i) {

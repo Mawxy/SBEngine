@@ -35,10 +35,18 @@ namespace sb {
 // are read once, the first time a search asks.
 //   SB_CHANCE=off                                           play decisions follow each sampled deal's
 //                                                            draw order, as before 2026-12-12
+//   SB_PLAN=<depth>                                         plan my later plays without the hidden tiles
+//                                                            (SearchParams::plan_depth; default 0, off)
+//   SB_PLAN_GROUP=<deals>, SB_PLAN_NODES=<nodes>, SB_PLAN_MARGIN=<points or "all">
+//                                                            its other settings (SearchParams)
 struct SearchDefaults {
     double solve_first_factor = 4.0;
     int solve_first_tiles = 27;
     bool play_chance_draws = true;
+    int plan_depth = 0;
+    int plan_group = 16;
+    int64_t plan_nodes = 0;
+    double plan_margin = 0.0;
 };
 SearchDefaults& search_defaults();
 
@@ -105,6 +113,27 @@ struct SearchParams {
     // --param chance_draws). Such a search is not solved first: solve first plays one draw order out.
     bool play_chance_draws = search_defaults().play_chance_draws;
     int chance_max = 6;
+    // Plan without the hidden tiles (play decisions only). Each sampled deal is searched with every
+    // tile in view, so the value of a play assumes that my later plays will each be the right one for
+    // the deal I am really in, which I will not know at the table. With plan_depth 1 or more, a play
+    // is valued like this instead: in every sampled deal the opponent makes their best reply; the
+    // deals are then put together by what I would have seen (their draws, their play, my own draws);
+    // and in each such group my next play has to be ONE play, the best for the group as a whole, not
+    // the best for each deal. From there on each deal is searched as before. plan_depth is how many
+    // of my later plays are held to this (2: the play after that one as well, and so on); 0 is the
+    // search as it was.
+    //   plan_group   a group with fewer deals than this is topped up with new deals that fit what I
+    //                would have seen, so that its play is not chosen from a handful (a group of one
+    //                would be no restriction at all).
+    //   plan_nodes   node budget of each of those extra searches (0: nodes_per_det).
+    //   plan_margin  the plays are taken best first by their usual value, which a held-back value
+    //                can only fall below; a play whose usual value is more than this far under the
+    //                best value found so far is not worked out (it is lowered by the average drop of
+    //                those that were). Negative: every play is worked out.
+    int plan_depth = search_defaults().plan_depth;
+    int plan_group = search_defaults().plan_group;
+    int64_t plan_nodes = search_defaults().plan_nodes;
+    double plan_margin = search_defaults().plan_margin;
     bool chance_taper = true;  // false: chance_max tiles at every chance draw (exact expectimax when it covers them all)
     uint64_t seed = 1;
     // Training only (sbtrain): called with every position the search evaluates at its
@@ -156,6 +185,10 @@ struct SearchStats {
     double avg_depth = 0;
     int exact = 0;       // determinizations solved to the end of the hand
     int fallbacks = 0;   // determinizations that could not honor inference
+    int plan_plays = 0;    // plan_depth: root plays worked out without the hidden tiles
+    int plan_groups = 0;   //   groups of deals I could not tell apart after those plays
+    int plan_searches = 0; //   extra searches it took
+    double plan_drop = 0;  //   average fall in value of the plays worked out (chips or equity points)
 };
 
 struct BidEval {
@@ -189,6 +222,14 @@ public:
     // way, in order: (seat that paid, chips).
     int8_t follow_line(Game after, int p, float* game = nullptr, Game* end = nullptr,
                        std::vector<std::pair<int8_t, int8_t>>* pays = nullptr);
+
+    // Centichips player p gained on the way from `from` to `to` (0 by equity, where values are
+    // not measured from a starting point), and the value to p of a finished hand: what a line's
+    // value is made of besides the search of where it stops.
+    int path_gain(const Game& from, const Game& to, int p) const {
+        return p_.equity ? 0 : 100 * ((from.pool(1 - p) - to.pool(1 - p)) - (from.pool(p) - to.pool(p)));
+    }
+    int end_value(const Game& end, int p) const { return terminal(end, p); }
 
     int64_t nodes() const { return total_nodes_; }
     // Of those, nodes spent on solve-first attempts that did not finish.
