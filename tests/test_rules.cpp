@@ -584,6 +584,58 @@ static void test_takes_the_win_on_the_table() {
         CHECK_EQ(moves.size(), size_t(7));
         CHECK(wins(moves[0].action) && wins(moves[1].action) && !wins(moves[2].action));
     }
+    // The rule is not about 1-1 or about the lead: any play, at any score, that counts enough on the
+    // board to take the opponent's last chips.
+    {   // I need 2 chips and lead: only a first tile that counts 10 ends the game ([5-5], [6-4]); [5-0] and [4-1] count 5.
+        Game g2;
+        g2.set_pools(5, 2);
+        g2.set_jockey(0);
+        g2.deal(make_order({T(5, 5), T(6, 4), T(5, 0), T(4, 1), T(1, 1), T(3, 1), T(5, 3)},
+                           {T(1, 0), T(2, 0), T(3, 0), T(6, 0), T(6, 2), T(6, 5), T(6, 6)}));
+        SearchParams p;
+        p.determinizations = 8;
+        p.nodes_per_det = 3000;
+        p.equity = true;
+        View v(0);
+        v.new_game();
+        v.set_jockey(0);
+        v.set_pools(5, 2);
+        v.start_hand(g2.hand(0), -1);
+        v.observe(1, Action::make_bid(0));
+        const auto wins = [&](const Action& a) { return a.kind == Action::Play && (a.tile == T(5, 5) || a.tile == T(6, 4)); };
+        CHECK(wins(choose_action(v, p)));
+        const auto moves = analyze_moves(v, p);
+        CHECK(wins(moves[0].action) && wins(moves[1].action) && !wins(moves[2].action));
+    }
+    {   // Mid-hand, I need 3 chips: the opponent led [6-6] (12 on the board) and my [6-3] makes it 15.
+        Game g3;
+        g3.set_pools(9, 3);
+        g3.set_jockey(1);
+        g3.deal(make_order({T(6, 3), T(6, 4), T(6, 1), T(2, 0), T(1, 1), T(3, 1), T(5, 2)},
+                           {T(6, 6), T(2, 1), T(3, 0), T(4, 0), T(4, 2), T(5, 4), T(5, 1)}));
+        SearchParams p;
+        p.determinizations = 8;
+        p.nodes_per_det = 3000;
+        p.equity = true;
+        View v(0);
+        v.new_game();
+        v.set_jockey(1);
+        v.set_pools(9, 3);
+        v.start_hand(g3.hand(0), -1);
+        g3.apply(Action::make_bid(0));
+        v.observe(0, Action::make_bid(0));
+        Action lead;
+        for (const Action& a : g3.legal_actions())
+            if (a.kind == Action::Play && a.tile == T(6, 6)) lead = a;
+        CHECK(lead.kind == Action::Play);
+        g3.apply(lead);
+        v.observe(1, lead);
+        const Action a = choose_action(v, p);
+        CHECK(a.kind == Action::Play && a.tile == T(6, 3));
+        CHECK(analyze_moves(v, p).front().action.tile == T(6, 3));
+        g3.apply(a);
+        CHECK(g3.phase() == Phase::GameOver && g3.winner() == 0);
+    }
 }
 
 static void test_search_smoke_equity() {
