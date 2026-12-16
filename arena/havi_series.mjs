@@ -8,6 +8,8 @@
 //                                               N+ trained by game equity). Each bot gets its own default --dir.
 //                              [--equity 1]     by game equity without naming a bot (use its own --dir)
 //                              [--dir havi-series]
+//                              [--env NAME=VALUE,NAME=VALUE]  environment variables for our engine (its
+//                                               switches, e.g. SB_READ=1). Use a --dir of its own.
 //
 // Games come in pairs: games 2k and 2k+1 start from the same deal with seats swapped.
 // Output: <dir>/games.csv (one line per game), <dir>/hands.csv (one line per hand: starting hands,
@@ -40,6 +42,9 @@ const cfg = {
   dir: args.dir ?? (args.bot === "N+" ? "havi-series-nplus" : args.bot === "N-" ? "havi-series-nminus" : "havi-series"),
 };
 
+cfg.envText = args.env || "";
+cfg.env = Object.fromEntries(cfg.envText.split(",").filter(Boolean).map((kv) => { const i = kv.indexOf("="); return [kv.slice(0, i), kv.slice(i + 1)]; }));
+
 if (args.worker) await workerMain(); else await masterMain();
 
 // ---------------------------------------------------------------- worker: plays the games it is sent
@@ -54,7 +59,7 @@ async function workerMain() {
   const H = ctx.HaviEngine;
   if (adapter.haviInit) adapter.haviInit(H, null);
 
-  const proc = spawn(cfg.sbcli, [...(cfg.models ? [cfg.models] : []), ...(cfg.bot ? ["--bot", cfg.bot] : []), ...(cfg.equity ? ["--equity"] : [])], { env: { ...process.env, SB_THREADS: "1" }, stdio: ["pipe", "pipe", "pipe"] });
+  const proc = spawn(cfg.sbcli, [...(cfg.models ? [cfg.models] : []), ...(cfg.bot ? ["--bot", cfg.bot] : []), ...(cfg.equity ? ["--equity"] : [])], { env: { ...process.env, SB_THREADS: "1", ...cfg.env }, stdio: ["pipe", "pipe", "pipe"] });
   let errBuf = "", modelsLine = "none (untrained)";
   proc.stderr.on("data", (d) => { errBuf += d; const m = /Engine models: (.*)\r?\n/.exec(errBuf); if (m) modelsLine = m[1]; });
   proc.on("exit", (code) => { process.send({ type: "fatal", error: `sbcli exited (${code}) ${errBuf.slice(-300)}` }); process.exit(1); });
@@ -225,7 +230,7 @@ async function masterMain() {
       `- Net chips per hand for ${us}: ${mean >= 0 ? "+" : ""}${mean.toFixed(2)} (se ${(sd / Math.sqrt(hn.length)).toFixed(2)}, ${hn.length} hands, ${(hn.length / n).toFixed(1)} per game).`,
       `- HaviEngine fallbacks: ${fb}, mapping failures: ${mf}. Games skipped on errors this session: ${errors}.`,
       "",
-      `Settings: ${us}, ${cfg.dets} deals x ${cfg.nodes} nodes, 1 thread per game, models: ${models}${cfg.equity && !/equity play/.test(models) ? ", equity play" : ""}. HaviEngine ${cfg.havi}, ${cfg.haviMs} ms per move. ${cfg.workers} games at a time. Seed ${cfg.seed}; games 2k and 2k+1 share a deal with seats swapped.`,
+      `Settings: ${us}${cfg.envText ? " with " + cfg.envText : ""}, ${cfg.dets} deals x ${cfg.nodes} nodes, 1 thread per game, models: ${models}${cfg.equity && !/equity play/.test(models) ? ", equity play" : ""}. HaviEngine ${cfg.havi}, ${cfg.haviMs} ms per move. ${cfg.workers} games at a time. Seed ${cfg.seed}; games 2k and 2k+1 share a deal with seats swapped.`,
       "",
       `Average ${avgSec.toFixed(0)} s per game.` + (n > doneAtStart && left > 0 ? ` This session: ${rate.toFixed(0)} games per hour, about ${(left / rate).toFixed(1)} h to go.` : ""),
       "",
