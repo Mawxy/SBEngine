@@ -1,0 +1,10 @@
+A test build, not a version: built 2026-12-16 from the working tree on top of commit c8e5356, with reading the
+opponent's plays behind a switch.
+With no switch set it plays exactly as versions\v6-post-candidate, with or without read.bin in the models folder
+(checked move for move on the Linux build, 6 games).
+The switch: environment variable SB_READ=1 (needs read.bin in the models folder, e.g. ..\models\round2-read).
+For its play decisions the engine then deals four times as many deals of the hidden tiles, weights each by how
+well it explains the plays the opponent has made this hand, and searches deals drawn by weight.
+SB_POST=knots puts the bids back to version 5's, so that reading is the only difference from version 5.
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh. Files: sbcli.exe only.
+Linux build of the same source: unit tests 4,625,187 passed, 0 failed.
