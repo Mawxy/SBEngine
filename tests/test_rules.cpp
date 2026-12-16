@@ -11,6 +11,7 @@
 #include <sstream>
 
 #include "../src/met.h"
+#include "../src/models.h"
 #include "../src/post_table.h"
 #include "../src/search.h"
 #include "../src/session.h"
@@ -728,6 +729,122 @@ static void test_view_reveal_opp() {
         }
     }
     CHECK(orders > 0);  // the boneyard is still dealt in different orders
+}
+
+// Reading the opponent's plays (View::seen, read_log_likelihood, SearchParams::read_plays).
+// The view keeps the table as the opponent sees it, built from public events only. Given the tiles
+// they really held, it must show exactly what their own view showed when they chose: the same
+// plays to choose from and the same inputs to the choice model for each. And it must not depend on
+// my own tiles in any way they could not know.
+static void test_reading_the_opponent() {
+    std::mt19937_64 rng(4040);
+    long long plays = 0, kept = 0, cleared = 0;
+    Mlp model(kChoiceInputs, 8, 4);
+    model.init_random(rng, 0.3f);
+    for (int game = 0; game < 300; ++game) {
+        Game g;
+        View v[2] = {View(0), View(1)};
+        for (auto& x : v) x.new_game();
+        g.new_game(rng);
+        if (game % 2) {  // a hand with a jockey, so with bidding and a free lead
+            g.set_pools(5 + int(rng() % 26), 5 + int(rng() % 26));
+            g.set_jockey(int(rng() % 2));
+            std::array<int8_t, kNumTiles> o;
+            std::iota(o.begin(), o.end(), int8_t{0});
+            portable_shuffle(o.data(), kNumTiles, rng);
+            g.deal(o);
+        }
+        for (int q = 0; q < 2; ++q) {
+            v[q].set_jockey(g.jockey());
+            v[q].set_pools(g.pool(0), g.pool(1));
+            v[q].start_hand(g.hand(q), g.to_move());
+        }
+        while (g.phase() == Phase::Bidding || g.phase() == Phase::Play) {
+            const auto acts = g.legal_actions();
+            const int w = g.to_move(), r = 1 - w;
+            const Action a = g.phase() == Phase::Bidding ? acts[rng() % std::min<size_t>(acts.size(), 3)] : acts[rng() % acts.size()];
+            const TileMask held = g.hand(w);
+            const size_t before = v[r].seen().size();
+            const bool choice = g.phase() == Phase::Play && a.kind == Action::Play && acts.size() >= 2;
+            std::vector<std::vector<int>> real;
+            if (choice)
+                for (const Action& c : acts) {
+                    int idx[128];
+                    const int n = choice_features(v[w], c, idx);
+                    real.emplace_back(idx, idx + n);
+                }
+            g.apply(a);
+            const bool live = g.phase() == Phase::Play || g.phase() == Phase::Bidding;
+            for (int k = 0; k < 2; ++k) v[k].observe(w, a, (k == w && a.kind == Action::Draw) ? g.last_drawn() : -1);
+            if (a.kind == Action::Draw) {
+                CHECK(v[r].seen().empty());  // a draw: the tiles they hold now were not all there before
+                ++cleared;
+            }
+            if (choice) {
+                CHECK_EQ(v[r].seen().size(), before + 1);
+                if (v[r].seen().size() != before + 1) continue;
+                const View::Seen& s = v[r].seen().back();
+                CHECK(s.action == a);
+                const View saw = s.saw.with_hand(held);
+                CHECK(saw.legal_actions() == acts);
+                if (saw.legal_actions() == acts)
+                    for (size_t i = 0; i < acts.size(); ++i) {
+                        int idx[128];
+                        const int n = choice_features(saw, acts[i], idx);
+                        CHECK(std::vector<int>(idx, idx + n) == real[i]);
+                    }
+                ++plays;
+            } else if (a.kind == Action::Play && live) {
+                // The only tile that goes is remembered too (it may not have been the only one under another hand); a forced lead is not.
+                CHECK(v[r].seen().size() == before || v[r].seen().size() == before + 1);
+            }
+            // The likelihood of their plays is a sum of logs of chances: never above 0, and the true hand can always have made them.
+            if (live && g.phase() == Phase::Play && !v[r].seen().empty()) {
+                int terms = 0;
+                const double ll = read_log_likelihood(v[r], g.hand(w), model, &terms);
+                CHECK(ll <= 1e-12 && ll > -1e6);
+                CHECK(terms <= int(v[r].seen().size()));
+                ++kept;
+            }
+        }
+    }
+    CHECK(plays > 2000 && kept > 2000 && cleared > 200);
+    // In the search: off by default; on, the deals searched are drawn by weight and the play is still one of mine.
+    CHECK(SearchParams().read_plays == 0);
+    {
+        Game g;
+        View v[2] = {View(0), View(1)};
+        for (auto& x : v) x.new_game();
+        g.new_game(rng);
+        for (int q = 0; q < 2; ++q) v[q].start_hand(g.hand(q), g.to_move());
+        int checked = 0;
+        while (g.phase() == Phase::Play && checked < 6) {
+            const auto acts = g.legal_actions();
+            const int w = g.to_move();
+            if (acts.size() >= 2 && !v[w].seen().empty()) {
+                SearchParams p;
+                p.determinizations = 8;
+                p.nodes_per_det = 1500;
+                p.read_model = &model;
+                p.read_plays = 1.0;
+                SearchStats st;
+                const auto moves = analyze_moves(v[w], p, &st);
+                CHECK_EQ(moves.size(), acts.size());
+                CHECK(st.read_terms >= 0 && st.read_deals >= 1.0 && st.read_deals <= 8.0 * p.read_pool + 1e-9);
+                SearchParams off = p;
+                off.read_plays = 0;
+                SearchStats st0;
+                analyze_moves(v[w], off, &st0);
+                CHECK(st0.read_terms == 0 && st0.read_deals == 0);
+                ++checked;
+            }
+            const Action a = acts[rng() % acts.size()];
+            g.apply(a);
+            if (g.phase() != Phase::Play) break;
+            for (int k = 0; k < 2; ++k) v[k].observe(w, a, (k == w && a.kind == Action::Draw) ? g.last_drawn() : -1);
+        }
+        CHECK(checked > 0);
+    }
 }
 
 static void test_takes_the_win_on_the_table() {
@@ -1956,6 +2073,7 @@ int main() {
     test_search_exact_equity();
     test_search_smoke_equity();
     test_takes_the_win_on_the_table();
+    test_reading_the_opponent();
     test_view_reveal_opp();
     test_post_by_score();
     test_plan_without_hidden_tiles();

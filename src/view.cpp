@@ -52,7 +52,8 @@ void View::start_hand(TileMask my_hand, int leader) {
     my_hand_ = my_hand;
     layout_ = Layout{};
     bone_count_ = kNumTiles - 2 * rules_.hand_size;
-    groups_.assign(1, Group{rules_.hand_size, my_hand});
+    // A mirror's tiles are a stand-in: they rule nothing out (with_hand puts a guess in).
+    groups_.assign(1, Group{rules_.hand_size, is_mirror_ ? TileMask{0} : my_hand});
     bid_ = 0;
     high_bidder_ = -1;
     forced_lead_ = -1;
@@ -61,7 +62,10 @@ void View::start_hand(TileMask my_hand, int leader) {
     last_end_ = HandEnd::None;
     ++hand_number_;
     hand_serial_ = ++g_hand_serials;
+    seen_.clear();
+    mirror_.clear();
 
+    start_mirror(leader);
     if (jockey_ >= 0) {
         phase_ = Phase::Bidding;
         to_move_ = 1 - jockey_;
@@ -70,14 +74,71 @@ void View::start_hand(TileMask my_hand, int leader) {
     phase_ = Phase::Play;
     to_move_ = leader;
     if (leader == me_) {
-        forced_lead_ = max_key_tile(my_hand_);
-        groups_[0].forbid |= tiles_above_key(lead_key(forced_lead_));
+        if (!is_mirror_) {  // a mirror does not know its tiles: the bound is added when its lead is seen (watch)
+            forced_lead_ = max_key_tile(my_hand_);
+            groups_[0].forbid |= tiles_above_key(lead_key(forced_lead_));
+            groups_[0].pub |= tiles_above_key(lead_key(forced_lead_));  // public once the lead is on the table
+        }
     } else {
         opp_forced_ = true;
     }
 }
 
+// The opponent's side of the table, started with seven stand-in tiles (never looked at: with_hand
+// puts a real guess in their place).
+void View::start_mirror(int leader) {
+    if (is_mirror_) return;
+    View m(opp(), rules_);
+    m.is_mirror_ = true;
+    m.jockey_ = jockey_;
+    m.pool_ = pool_;
+    m.hand_number_ = hand_number_ - 1;
+    TileMask stand_in = 0;
+    for (int t = 0; t < kNumTiles && tile_count(stand_in) < rules_.hand_size; ++t) stand_in |= tile_bit(t);
+    m.start_hand(stand_in, leader);
+    mirror_.assign(1, std::move(m));
+}
+
+View View::with_hand(TileMask hand) const {
+    View v = *this;
+    v.my_hand_ = hand;
+    for (auto& g : v.groups_) g.forbid = g.pub | hand | layout_.played();
+    return v;
+}
+
+void View::watch(int player, const Action& a) {
+    if (is_mirror_ || mirror_.empty()) return;
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        View& m = mirror_[0];
+        if (player == opp()) {
+            if (a.kind == Action::Draw) {
+                seen_.clear();
+                m.observe(player, a, first_tile(kAllTiles & ~m.layout_.played()));  // which tile is theirs to know
+                return;
+            }
+            if (a.kind == Action::Play) {
+                const bool forced = layout_.empty() && opp_forced_;
+                if (phase_ == Phase::Play && !forced) seen_.push_back(Seen{m, a});
+                if (forced) {  // their forced lead tells me what it told them about my tiles
+                    for (auto& g : m.groups_) g.forbid |= tiles_above_key(lead_key(a.tile)), g.pub |= tiles_above_key(lead_key(a.tile));
+                }
+                m.my_hand_ |= tile_bit(a.tile);
+            }
+        }
+        m.observe(player, a);
+#if defined(__cpp_exceptions)
+    } catch (...) {  // the mirror is an extra: if it falls out of step, do without it for this hand
+        mirror_.clear();
+        seen_.clear();
+    }
+#endif
+}
+
 void View::set_position(TileMask my_hand, const Layout& layout, int opp_count, int to_move) {
+    seen_.clear();
+    mirror_.clear();
     phase_ = Phase::Play;
     to_move_ = to_move;
     winner_ = -1;
@@ -139,6 +200,7 @@ void View::merge_groups() {
         for (auto& o : out)
             if (o.forbid == g.forbid) {
                 o.count += g.count;
+                o.pub &= g.pub;  // what holds for every slot of the merged group
                 merged = true;
                 break;
             }
@@ -148,12 +210,12 @@ void View::merge_groups() {
 }
 
 void View::void_opp(TileMask tiles) {
-    for (auto& g : groups_) g.forbid |= tiles;
+    for (auto& g : groups_) g.forbid |= tiles, g.pub |= tiles;
     merge_groups();
 }
 
 void View::add_group(int count, TileMask forbid) {
-    groups_.push_back(Group{count, forbid | my_hand_ | layout_.played()});
+    groups_.push_back(Group{count, forbid | (is_mirror_ ? TileMask{0} : my_hand_) | layout_.played(), forbid | layout_.played()});
     merge_groups();
 }
 
@@ -170,13 +232,14 @@ void View::remove_from_groups(int t) {
             if (groups_[i].count > 0 && (best < 0 || tile_count(groups_[i].forbid) < tile_count(groups_[best].forbid)))
                 best = i;
         if (best < 0) fail("opponent has no tiles");
-        for (auto& g : groups_) g.forbid &= ~tile_bit(t);
+        for (auto& g : groups_) g.forbid &= ~tile_bit(t), g.pub &= ~tile_bit(t);
     }
     --groups_[best].count;
     merge_groups();
 }
 
 void View::observe(int player, const Action& a, int drawn_tile) {
+    watch(player, a);
     const int other = 1 - player;
     switch (a.kind) {
         case Action::Bid: {
@@ -205,7 +268,8 @@ void View::observe(int player, const Action& a, int drawn_tile) {
             if (player == me_) {
                 if (drawn_tile < 0) fail("view: my draw needs the tile");
                 my_hand_ |= tile_bit(drawn_tile);
-                for (auto& g : groups_) g.forbid |= tile_bit(drawn_tile);
+                if (!is_mirror_)
+                    for (auto& g : groups_) g.forbid |= tile_bit(drawn_tile);
                 merge_groups();
             } else {
                 void_opp(layout_.playable_mask());
@@ -225,10 +289,16 @@ void View::observe(int player, const Action& a, int drawn_tile) {
             if (player == me_) {
                 if (!(my_hand_ & tile_bit(t))) fail("view: tile not in my hand");
                 my_hand_ &= ~tile_bit(t);
+                // On the table now: ruled out for the opponent by a public fact. (For my real tiles this
+                // changes nothing in `forbid`; a mirror, whose tiles rule nothing out, needs it.)
+                for (auto& g : groups_) g.forbid |= tile_bit(t), g.pub |= tile_bit(t);
             } else {
-                if (opp_forced_ && layout_.empty()) groups_[0].forbid |= tiles_above_key(lead_key(t));
+                if (opp_forced_ && layout_.empty()) {
+                    groups_[0].forbid |= tiles_above_key(lead_key(t));
+                    groups_[0].pub |= tiles_above_key(lead_key(t));
+                }
                 remove_from_groups(t);
-                for (auto& g : groups_) g.forbid |= tile_bit(t);
+                for (auto& g : groups_) g.forbid |= tile_bit(t), g.pub |= tile_bit(t);
             }
             opp_forced_ = false;
             forced_lead_ = -1;
@@ -269,6 +339,7 @@ void View::settle(TileMask opp_revealed) {
 }
 
 void View::set_pools(int p0, int p1) {
+    if (!mirror_.empty()) mirror_[0].pool_ = {p0, p1};
     pool_ = {p0, p1};
     if (p0 <= 0 || p1 <= 0) {
         phase_ = Phase::GameOver;

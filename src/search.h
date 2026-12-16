@@ -41,7 +41,11 @@ namespace sb {
 //                                                            its other settings (SearchParams)
 //   SB_POST=knots                                           bids value the post with the correction used
 //                                                            up to version 5 (SearchParams::post_by_score off)
+//   SB_READ=<strength>, SB_READ_POOL=<times>               read the opponent's tiles from their plays
+//                                                            (SearchParams::read_plays; default 0, off)
 struct SearchDefaults {
+    double read_plays = 0.0;
+    int read_pool = 4;
     bool post_by_score = true;
     double solve_first_factor = 4.0;
     int solve_first_tiles = 27;
@@ -122,6 +126,16 @@ struct SearchParams {
     // --param chance_draws). Such a search is not solved first: solve first plays one draw order out.
     bool play_chance_draws = search_defaults().play_chance_draws;
     int chance_max = 6;
+    // Read the opponent's tiles from their plays (play decisions only; needs the choice model,
+    // read.bin). Today every deal that fits the hard facts (tiles seen, draws, passes, forced leads)
+    // is as likely as any other. With read_plays above 0, read_pool times as many deals are dealt,
+    // each is given a weight: how likely the plays the opponent has made this hand (since their last
+    // draw) would have been had they held that deal's tiles, by the choice model, to the power
+    // read_plays (1: as the model says; less: trusted less). The deals to search are then drawn from
+    // those in proportion to weight. Everything after that is as before. 0: off.
+    const Mlp* read_model = models().read;
+    double read_plays = search_defaults().read_plays;
+    int read_pool = search_defaults().read_pool;
     // Plan without the hidden tiles (play decisions only). Each sampled deal is searched with every
     // tile in view, so the value of a play assumes that my later plays will each be the right one for
     // the deal I am really in, which I will not know at the table. With plan_depth 1 or more, a play
@@ -194,6 +208,8 @@ struct SearchStats {
     double avg_depth = 0;
     int exact = 0;       // determinizations solved to the end of the hand
     int fallbacks = 0;   // determinizations that could not honor inference
+    int read_terms = 0;    // read_plays: plays of the opponent's that were read (0: nothing to read, deals as usual)
+    double read_deals = 0; //   how many of the dealt deals still count after weighting (effective sample size)
     int plan_plays = 0;    // plan_depth: root plays worked out without the hidden tiles
     int plan_groups = 0;   //   groups of deals I could not tell apart after those plays
     int plan_searches = 0; //   extra searches it took
@@ -302,6 +318,11 @@ private:
     bool last_exact_ = false;
     std::vector<std::array<Action, Game::kMaxPlayMoves>> move_stack_;
 };
+
+// How likely the opponent's plays of this hand (v.seen()) were if they hold `opp_hand` now: the log
+// of the chance the choice model gives them, play by play. `terms` (optional) counts the plays that
+// had an alternative under that hand.
+double read_log_likelihood(const View& v, TileMask opp_hand, const Mlp& model, int* terms = nullptr);
 
 // Rank my legal moves (my turn, play phase). Sorted best first.
 std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p, SearchStats* stats = nullptr);

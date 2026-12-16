@@ -119,6 +119,14 @@ class Session {
 public:
     std::string command(const std::string& line);
 
+    // For tools that replay records move by move (tools/sbread.cpp). The game with both hands
+    // known, if there is one now; the recording seat (0 or 1) and its view; the other seat's own
+    // view, while it can be kept (app-dealt games, or both hands entered and every draw shown).
+    const Game* referee() const { return full_game(); }
+    int seat() const { return me_; }
+    const View& view() const { return view_; }
+    const View* other_view() const { return match_ || opp_view_ok_ ? &bot_view_ : nullptr; }
+
 private:
     struct HistMove {
         int seat;

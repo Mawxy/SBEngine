@@ -27,6 +27,25 @@ int info_features(const View& v, int* out) {
     return n;
 }
 
+namespace {
+int pool_band(int p) { return p <= 3 ? std::max(p, 1) - 1 : p <= 5 ? 3 : p <= 9 ? 4 : p <= 14 ? 5 : p <= 19 ? 6 : p <= 24 ? 7 : 8; }
+}  // namespace
+
+int choice_features(const View& before, const Action& play, int* out) {
+    View after = before;
+    const int me = before.me(), opp = before.opp();
+    after.observe(me, play);
+    int n = info_features(after, out);
+    const int gain = before.pool(opp) - after.pool(opp);
+    out[n++] = kInfoInputs + std::min(std::max(gain, 0), 4);
+    if (after.phase() != Phase::Play && after.my_hand() == 0) out[n++] = kInfoInputs + 5;
+    if (after.phase() == Phase::GameOver && after.winner() == me) out[n++] = kInfoInputs + 6;
+    out[n++] = kInfoInputs + 7 + play.tile;
+    out[n++] = kInfoInputs + 35 + pool_band(before.pool(me));
+    out[n++] = kInfoInputs + 44 + pool_band(before.pool(opp));
+    return n;
+}
+
 Models& models() {
     static Models m = [] {
         Models x;
@@ -45,7 +64,7 @@ bool mlp_to_nnue(const Mlp& m, NNWeights& out) {
 
 std::string load_models_from(const std::string& dir) {
     static NNWeights eval_w;
-    static Mlp eval_m, bid_m, info_m;
+    static Mlp eval_m, bid_m, info_m, read_m;
     Models& M = models();
     std::string sum;
     const std::string sep = dir.empty() || dir.back() == '/' || dir.back() == '\\' ? "" : "/";
@@ -68,6 +87,10 @@ std::string load_models_from(const std::string& dir) {
         char buf[64];
         std::snprintf(buf, sizeof buf, ", info-set network (weight %.2f)", info_m.meta);
         sum += buf;
+    }
+    if (read_m.load(dir + sep + "read.bin") && read_m.in == kChoiceInputs) {
+        M.read = &read_m;
+        sum += ", choice model";
     }
     static MetTable met_t;
     if (met_load(met_t, dir + sep + "met.txt")) {

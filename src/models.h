@@ -30,17 +30,32 @@ constexpr int kInfoInputs = 182;
 constexpr int kInfoH1 = 128, kInfoH2 = 32;
 int info_features(const View& v, int* out);
 
+// The choice model ("read.bin"): how likely a player is to make a play, from what that player can
+// see. One number per legal play, about the chance that it is the one chosen; the plays of one
+// decision are compared with each other. Inputs: the information-set inputs of the position after
+// the play (as the mover sees it), then
+//   kInfoInputs + 0..4    chips the play scores (4: four or more)
+//   + 5                   the play goes out
+//   + 6                   the play wins the game
+//   + 7..34               the tile played
+//   + 35..43, 44..52      the mover's pool and the other pool before the play, in bands
+// Trained on game records by `sbread train`. Used to read the opponent's tiles from their plays
+// (SearchParams::read_plays).
+constexpr int kChoiceInputs = kInfoInputs + 53;
+int choice_features(const View& before, const Action& play, int* out);
+
 struct Models {
     const NNWeights* eval = nullptr;
     const Mlp* bid = nullptr;
     const Mlp* info = nullptr;
     float info_weight = 0;  // blend: (1 - w) * PIMC + w * info network
+    const Mlp* read = nullptr;  // the choice model
     std::string description;
 };
 
 Models& models();
 
-// Loads eval.bin, bid.bin and info.bin from a folder (any that exist and are valid)
+// Loads eval.bin, bid.bin, info.bin and read.bin from a folder (any that exist and are valid)
 // into models(). Returns a one-line summary.
 std::string load_models_from(const std::string& dir);
 

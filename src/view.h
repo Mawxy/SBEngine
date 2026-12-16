@@ -52,6 +52,22 @@ public:
     // perfectly from the bids and plays. Every sampled deal then gives the opponent that hand; the
     // boneyard's order stays unknown. The most that reading the opponent's hand could ever be worth.
     void reveal_opp(TileMask opp_hand);
+    // This view as it would be if I held `hand` instead (the same number of tiles, none of them
+    // on the table): what the other player might have been looking at, for a model of how they
+    // choose. Everything known about the opponent is kept as it is.
+    // What is ruled out for the opponent only because of my real tiles is taken back, so the
+    // result shows nothing of the hand I really hold.
+    View with_hand(TileMask hand) const;
+
+    // Reading the opponent's plays. Beside my own view I keep the table as the OPPONENT sees it
+    // (their knowledge of my hand comes from the same public events: my draws, passes and leads),
+    // with a stand-in for their tiles. Every play they choose is remembered with that view as it
+    // was just before: `seen()` lists their plays of this hand since their last draw, oldest first.
+    // seen()[k].saw.with_hand(h) is then what they were looking at if they held h, which a model of
+    // how they choose can be asked about (search.cpp, read_log_likelihood). A draw clears the list:
+    // the tiles they hold now were not all in their hand before it.
+    struct Seen;
+    const std::vector<Seen>& seen() const { return seen_; }
 
     // Sample a full game state consistent with this view. `ok` reports whether
     // all inference constraints could be honored.
@@ -90,13 +106,22 @@ private:
     struct Group {
         int count;
         TileMask forbid;
+        // The part of `forbid` that anyone watching the table could work out (draws, passes, forced
+        // leads, tiles played), without the tiles that are ruled out only because I hold them.
+        // Used by with_hand; nothing else reads it.
+        TileMask pub = 0;
     };
     void pay(int payer, int chips);
     void void_opp(TileMask tiles);
     void add_group(int count, TileMask forbid);
     void remove_from_groups(int t);
     void merge_groups();
+    void start_mirror(int leader);
+    void watch(int player, const Action& a);  // keeps mirror_ and seen_ in step, before the action is applied here
 
+    bool is_mirror_ = false;
+    std::vector<View> mirror_;  // none or one: the opponent's side of the table (see seen())
+    std::vector<Seen> seen_;
     Rules rules_;
     int me_;
     Phase phase_ = Phase::HandOver;
@@ -116,6 +141,11 @@ private:
     bool opp_forced_ = false;
     int passes_ = 0;
     HandEnd last_end_ = HandEnd::None;
+};
+
+struct View::Seen {
+    View saw;       // the opponent's view just before the play, their own tiles a stand-in
+    Action action;  // the play they made
 };
 
 }  // namespace sb

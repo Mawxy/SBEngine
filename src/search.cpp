@@ -72,6 +72,8 @@ SearchDefaults& search_defaults() {
         }
         if (const char* s = std::getenv("SB_SOLVE_TILES"))
             if (const int t = std::atoi(s); t > 0) x.solve_first_tiles = std::min(t, kNumTiles);
+        if (const char* s = std::getenv("SB_READ")) x.read_plays = std::max(0.0, std::atof(s));
+        if (const char* s = std::getenv("SB_READ_POOL")) x.read_pool = std::max(1, std::atoi(s));
         if (const char* s = std::getenv("SB_POST")) x.post_by_score = std::string(s) != "knots";
         if (const char* s = std::getenv("SB_PLAN")) x.plan_depth = std::max(0, std::atoi(s));
         if (const char* s = std::getenv("SB_PLAN_GROUP")) x.plan_group = std::max(1, std::atoi(s));
@@ -932,6 +934,88 @@ void plan_refine(const View& v, const std::vector<Game>& worlds, const std::vect
 }
 }  // namespace
 
+double read_log_likelihood(const View& v, TileMask opp_hand, const Mlp& model, int* terms) {
+    const auto& seen = v.seen();
+    double ll = 0;
+    TileMask h = opp_hand;
+    std::vector<Action> cand;
+    for (size_t k = seen.size(); k-- > 0;) {
+        h |= tile_bit(seen[k].action.tile);  // before each play they also held the tile they then played
+        const View saw = seen[k].saw.with_hand(h);
+        cand = saw.legal_actions();
+        if (cand.size() < 2) continue;
+        double chosen = -1, sum = 0;
+        for (const Action& a : cand) {
+            int idx[128];
+            const int n = choice_features(saw, a, idx);
+            const double s = std::min(1.0, std::max(0.01, static_cast<double>(model.eval(idx, n))));
+            sum += s;
+            if (a == seen[k].action) chosen = s;
+        }
+        if (chosen < 0) continue;  // not a play that hand could make on that table: leave it to the hard facts
+        ll += std::log(chosen / sum);
+        if (terms) ++*terms;
+    }
+    return ll;
+}
+
+namespace {
+// The deals a play decision searches. Without reading: deal d from its own stream, as always.
+// With reading: read_pool times as many are dealt (the first of them the same deals as without),
+// weighted by how well each explains the opponent's plays, and the ones to search are drawn from
+// them in proportion (systematic resampling: a deal with weight share s is taken about s x D times).
+void deal_for_play(const View& v, const SearchParams& p, std::vector<Game>& worlds, std::vector<char>& fallback, SearchStats* st) {
+    const int D = p.determinizations;
+    worlds.resize(D, Game(v.rules()));
+    fallback.assign(D, 0);
+    const bool read = p.read_plays > 0 && p.read_model && p.read_model->in == kChoiceInputs && !v.seen().empty() && p.read_pool >= 1;
+    if (!read) {
+        for (int d = 0; d < D; ++d) {
+            std::mt19937_64 rng = det_rng(p, d);
+            bool ok = true;
+            worlds[d] = v.determinize(rng, &ok);
+            fallback[d] = !ok;
+        }
+        return;
+    }
+    const int K = D * p.read_pool;
+    std::vector<Game> pool(K, Game(v.rules()));
+    std::vector<char> pool_fb(K, 0);
+    std::vector<double> w(K);
+    int terms = 0;
+    double top = -1e300;
+    for (int j = 0; j < K; ++j) {
+        std::mt19937_64 rng = det_rng(p, j);
+        bool ok = true;
+        pool[j] = v.determinize(rng, &ok);
+        pool_fb[j] = !ok;
+        int t = 0;
+        w[j] = p.read_plays * read_log_likelihood(v, pool[j].hand(v.opp()), *p.read_model, &t);
+        terms = std::max(terms, t);
+        top = std::max(top, w[j]);
+    }
+    double sum = 0, sq = 0;
+    for (double& x : w) {
+        x = std::exp(x - top);
+        sum += x;
+        sq += x * x;
+    }
+    if (st) {
+        st->read_terms = terms;
+        st->read_deals = sum * sum / sq;
+    }
+    std::mt19937_64 rng(mix64(p.seed * 0x9E3779B97F4A7C15ull + 0x4EADull));
+    const double step = sum / D;
+    double at = step * (static_cast<double>(rng() >> 11) / 9007199254740992.0), acc = 0;
+    int j = 0;
+    for (int d = 0; d < D; ++d, at += step) {
+        while (j < K - 1 && acc + w[j] <= at) acc += w[j++];
+        worlds[d] = pool[j];
+        fallback[d] = pool_fb[j];
+    }
+}
+}  // namespace
+
 static bool wins_now(const View& v, const Action& a) {
     if (a.kind != Action::Play) return false;
     View after = v;
@@ -951,13 +1035,14 @@ std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p_in, Sea
     std::vector<float> ge(static_cast<size_t>(D) * n);
     const int me = v.me();
     const bool plan = p.plan_depth > 0 && n >= 2;
-    std::vector<Game> worlds(plan ? D : 0);
+    std::vector<Game> worlds;
+    std::vector<char> fell_back;
+    SearchStats read_st;
+    deal_for_play(v, p, worlds, fell_back, &read_st);
 
     SearchStats st = run_dets(p, [&](int d, Searcher& s, DetResult& r) {
-        std::mt19937_64 rng = det_rng(p, d);
-        bool ok = true;
-        const Game g = v.determinize(rng, &ok);
-        r.fallback = !ok;
+        const Game& g = worlds[d];
+        r.fallback = fell_back[d] != 0;
         const std::vector<Action> acts = g.legal_actions();
         if (acts != root) fail("analyze_moves: determinization changed my legal moves");
         s.root_values(g, acts, per[d]);
@@ -966,8 +1051,9 @@ std::vector<MoveEval> analyze_moves(const View& v, const SearchParams& p_in, Sea
             c.apply(acts[i]);
             oc[d * n + i] = s.follow_line(c, me, &ge[d * n + i]);
         }
-        if (plan) worlds[d] = g;
     });
+    st.read_terms = read_st.read_terms;
+    st.read_deals = read_st.read_deals;
     if (plan) plan_refine(v, worlds, root, per, p, p.plan_depth, mix64(p.seed ^ 0x91A2ull), st, true);
 
     std::vector<MoveEval> out(n);

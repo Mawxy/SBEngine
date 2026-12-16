@@ -53,3 +53,6 @@ target_link_libraries(sbequity sbcore Threads::Threads)
 # Speed and sameness benchmark: nodes per second and a fingerprint of every answer.
 add_executable(sbbench tools/sbbench.cpp)
 target_link_libraries(sbbench sbcore)
+
+add_executable(sbread tools/sbread.cpp)
+target_link_libraries(sbread sbcore)

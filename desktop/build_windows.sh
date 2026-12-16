@@ -9,6 +9,7 @@
 #   -> desktop/sbtable.exe         (match equity table from hands at every score)
 #   -> desktop/sbcli.exe           (command-line engine: HaviEngine series, OBDP server)
 #   -> desktop/sbbench.exe         (speed benchmark with a fingerprint of the engine's answers)
+#   -> desktop/sbread.exe          (the choice model: rows from game records, training, the reading check)
 # OUT=<folder> desktop/build_windows.sh writes the exes there instead of desktop/ (e.g. a dated
 # folder, so the builds in use are left as they are).
 set -e
@@ -24,7 +25,7 @@ $PY -m ziglang c++ -target x86_64-windows-gnu -std=c++20 -O2 -DSB_THREADS -DNDEB
 $PY -m ziglang c++ -target x86_64-windows-gnu -std=c++20 -O2 -DSB_TRAIN_THREADS -DNDEBUG -Isrc \
   $ENGINE src/mlp.cpp tools/sbtrain.cpp \
   -o "$OUT/sbtrain.exe"
-for t in sbsweep sbcheck sbtable sbcli sbbench; do
+for t in sbsweep sbcheck sbtable sbcli sbbench sbread; do
   $PY -m ziglang c++ -target x86_64-windows-gnu -std=c++20 -O2 -DSB_TRAIN_THREADS -DNDEBUG -Isrc \
     $ENGINE src/mlp.cpp tools/$t.cpp \
     -o "$OUT/$t.exe"
