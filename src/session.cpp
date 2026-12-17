@@ -681,6 +681,20 @@ std::string Session::command(const std::string& line) {
             const bool bidding = game_.phase() == Phase::Bidding;
             if (s == "hand" || (s == "plays" && !bidding) || (s == "bids" && bidding)) seen.reveal_opp(game_.hand(1 - bv.me()));
         }
+        // Off-model play test (never set in play): SB_TRICK=<percent> makes that share of this
+        // program's plays, where it has a choice, a random legal play instead of the engine's. An
+        // opponent that reads plays is then reading some that mean nothing. The draw depends only on
+        // the seed given, so the same position with the same seed is tricked the same way.
+        if (const char* trick = std::getenv("SB_TRICK")) {
+            const double share = std::atof(trick) / 100.0;
+            if (share > 0 && game_.phase() == Phase::Play) {
+                const std::vector<Action> acts = bv.legal_actions();
+                std::mt19937_64 r(p.seed * 0x9E3779B97F4A7C15ull + 0x7121Cull);
+                r.discard(4);
+                if (acts.size() >= 2 && static_cast<double>(r() >> 11) / 9007199254740992.0 < share)
+                    return "{\"ok\":true,\"move\":" + q(move_code(bv.layout(), diag_, acts[r() % acts.size()])) + ",\"tricked\":true}";
+            }
+        }
         const Action a = choose_action(seen, p);
         return "{\"ok\":true,\"move\":" + q(move_code(bv.layout(), diag_, a)) + "}";
     }

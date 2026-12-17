@@ -1,0 +1,8 @@
+A test build, not a version: built 2026-12-16 from the working tree on top of commit 6508ea2.
+The read-test build plus one more test switch: SB_TRICK=<percent> makes that share of the program's plays
+(where it has a choice) a random legal play instead of the engine's. It stands in for an opponent whose plays
+do not mean what the choice model takes them to mean. Never use it for real play.
+With no switch set it plays exactly as versions\read-test (checked move for move on the Linux build, 6 games).
+Other switches as in read-test: SB_READ=1 (reading on), SB_POST=knots (version 5's bids).
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh. Files: sbcli.exe only.
+Linux build of the same source: unit tests 4,625,187 passed, 0 failed.
