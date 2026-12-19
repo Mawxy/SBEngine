@@ -282,7 +282,8 @@ SbgImport sbg_import(const std::string& text) {
             const std::vector<std::string> w = words(t.substr(6));
             for (size_t i = 0; i + 1 < w.size(); ++i) {
                 const int st = seat_of(w[i]);
-                if (st >= 0) h.score[st] = std::atoi(w[i + 1].c_str()), h.score_known = true;
+                // Only a number is a score: "(game over, P1 wins)" names a seat again.
+                if (st >= 0 && std::isdigit(static_cast<unsigned char>(w[i + 1][0]))) h.score[st] = std::atoi(w[i + 1].c_str()), h.score_known = true;
             }
             h.game_over = l.find("game over") != std::string::npos;
             continue;
@@ -458,9 +459,25 @@ SbgImport sbg_import(const std::string& text) {
             return s;
         };
         if (tile_count(h.deal[view]) != 7) {
-            r.error = "Hand " + std::to_string(h.number) + " needs the " + std::string(both ? (view ? "P2" : "P1") : "you") +
-                      ": line with seven tiles.";
-            return r;
+            // A recorder that only writes the tiles it saw leaves a short hand line (or none) when
+            // a game ends before the hands are shown, usually on the last hand. Such a hand cannot
+            // be replayed from this seat; it is left out and the rest of the record is read.
+            const std::string who = both ? (view ? "P2" : "P1") : "you";
+            const std::string seen = std::to_string(tile_count(h.deal[view]));
+            std::string wmsg = "Hand " + std::to_string(h.number) + " is not replayed: the record has " + seen + " of the seven tiles " +
+                               (both ? who + " was" : "you were") + " dealt.";
+            if (h.score_known) {
+                const auto pts = [](int v) { char b[16]; std::snprintf(b, sizeof b, "%03d", v); return std::string(b); };
+                wmsg += std::string(h.game_over ? " The game ended in that hand: " : " Score after it: ") + (both ? "P1 " : view ? "opp " : "you ") +
+                        pts(h.score[0]) + ", " + (both ? "P2 " : view ? "you " : "opp ") + pts(h.score[1]) + ".";
+            }
+            r.warnings.push_back(wmsg);
+            if (h.game_over) break;
+            if (h.score_known) {
+                const int p1 = 30 - h.score[1] / 5, p2 = 30 - h.score[0] / 5;
+                if (p1 > 0 && p2 > 0) r.log.push_back("pools " + std::to_string(p1) + " " + std::to_string(p2));
+            }
+            continue;
         }
         bool has_bogus = false, has_resign = false;
         int opp_inline_draws = 0;
