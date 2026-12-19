@@ -1440,6 +1440,82 @@ static void test_sbg_gwc_and_comments() {
     CHECK(json_strings(a, "log") == json_strings(b, "log"));
 }
 
+static void test_sbg_short_last_hand() {
+    // A live recorder writes only the tiles it saw. When the game ends before the hands are shown
+    // (here on the first play of the last hand), that hand has a short P1: line and no P2: line.
+    // The record still loads: the hand is left out with a warning, the hands before it replay.
+    const char* rec = R"([Format "Both Sides"]
+[P1 "A"]
+[P2 "B"]
+[Result "1-0"]
+
+# Hand 4 — The Post (P2)
+P1: [1-3] [6-6] [2-5] [0-6] [1-5] [0-2] [3-3]
+P2: [1-4] [3-6] [2-6] [4-5] [0-1] [1-2] [2-3]
+   P1  no bid                    P2 starts  0:04
+01 P2    [4-1] ⥊           +05              0:07
+02 P1  [1-3]   →                            0:10
+03 P2    [3-6] →           +10              0:13
+04 P1  [6-6]   →                 spinner    0:16
+05 P2    [6-2] →                            0:19
+06 P1  [2-5]   →                            0:22
+07 P2    [5-4] →                            0:25
+08 P1  [0-6]   ↓                            0:28
+09 P2    [1-0] ↓                            0:31
+10 P1  [5-1]   ↓                            0:34
+11 P2    draw [5-5]
+         [5-5] ↓                            0:49
+12 P1  draw [1-6]
+       [6-1]   ↑                            0:52
+13 P2    [1-2] ↑           +20              0:55
+14 P1  [2-0]   ↑                            0:58
+15 P2    draw [0-4]
+         [0-4] ↑                            1:04
+16 P1  draw [0-3]
+       draw [4-6]
+       [6-4]   ←                            1:10
+17 P2    draw [2-4]
+         [4-2] →                            1:19
+18 P1  draw [4-4]
+       [4-4]   ↑                            1:22
+19 P2    [2-3] →                 domino     1:25
+P1 holds: [0-3] [3-3]  (9 pips)
+P2 scores (+10)
+score: P1 145, P2 095
+
+# Hand 5 — The Post (P2)
+P1: [2-3]
+   P1  bid 015
+   P2    accept 015        (+15) P1 starts  0:07
+01 P1  [3-2]   ⥊           +05              0:10
+score: P1 150, P2 110 (game over, P1 wins)
+)";
+    Session s;
+    const std::string imp = s.command(std::string("import\n") + rec);
+    CHECK(has(imp, "\"ok\":true"));
+    const auto log = json_strings(imp, "log");
+    const auto warnings = json_strings(imp, "warnings");
+    CHECK_EQ(static_cast<int>(warnings.size()), 1);
+    CHECK(!warnings.empty() && has(warnings[0], "Hand 5 is not replayed"));
+    CHECK(!warnings.empty() && has(warnings[0], "P1 150, P2 110"));  // not the seat named again in "(game over, P1 wins)"
+    CHECK(std::count_if(log.begin(), log.end(), [](const std::string& c) { return c.rfind("hand ", 0) == 0; }) == 1);
+    Session r;
+    const std::string st = replay_log(r, log);
+    CHECK(has(st, "\"ok\":true"));
+    CHECK(has(st, "\"phase\":\"handover\""));
+    // A short hand in the middle is left out too, and the hands after it are still read.
+    std::string mid = rec;
+    const size_t at = mid.find("# Hand 5");
+    std::string h4 = mid.substr(mid.find("# Hand 4"), at - mid.find("# Hand 4"));
+    h4.replace(h4.find("Hand 4"), 6, "Hand 6");
+    mid = mid.substr(0, at) + "# Hand 5 — The Post (P2)\nP1: [2-3]\n   P1  no bid                    P2 starts\nscore: P1 145, P2 095\n\n" + h4;
+    const std::string imp2 = s.command("import\n" + mid);
+    CHECK(has(imp2, "\"ok\":true"));
+    const auto log2 = json_strings(imp2, "log");
+    CHECK(std::count_if(log2.begin(), log2.end(), [](const std::string& c) { return c.rfind("hand ", 0) == 0; }) == 2);
+    CHECK_EQ(static_cast<int>(json_strings(imp2, "warnings").size()), 1);
+}
+
 static void test_sbg_one_side_draws() {
     // One Side + Draws: the opponent's deal is rebuilt from their plays, what they held and what they drew.
     const char* rec = R"([Format "One Side + Draws"]
@@ -2063,6 +2139,7 @@ int main() {
     test_sbg_irregularities();
     test_sbg_one_side_draws();
     test_sbg_gwc_and_comments();
+    test_sbg_short_last_hand();
     test_table_both_hands();
     test_chance_draws();
     test_notation();

@@ -1,4 +1,5 @@
 <title>Spectacular Bid Engine</title>
+<meta name="claude:search" content="Spectacular Bid Engine is an analysis board and bot for Spectacular Bid, a two-player All Fives dominoes game with bidding for the lead. Enter a game move by move to get the engine's best move and evaluation, play against the Flightline engine, watch it play another bot, or replay a saved .sbg game record with every decision graded. A blue and red scoreboard sits above a felt table of domino tiles, with the engine's read and the game log at the side. Also described as a dominoes engine, in the way Stockfish is a chess engine.">
 <meta name="description" content="Live analysis board for Spectacular Bid dominoes">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -268,6 +269,9 @@ h3.sub { margin: 4px 0 0; font-size: 0.95rem; }
 .mv span i.gd { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-left: 4px; vertical-align: 1px; }
 .gd.inacc { background: #d1a12a; } .gd.mistake { background: #d5762f; } .gd.blunder { background: var(--bad); }
 .arena-rack .rtile.next .tile-face { stroke: var(--focus); stroke-width: 3; }
+.enginepick { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; align-items: center; justify-items: start; }
+.picknote { margin: 6px 0 2px; }
+.levels button:disabled { opacity: 0.45; cursor: not-allowed; }
 textarea.loadbox { width: 100%; min-height: 110px; font-family: var(--f-mono); font-size: 0.8rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); padding: 8px; }
 textarea.record { width: 100%; min-height: 140px; white-space: pre; overflow-x: auto; font-family: var(--f-mono); font-size: 0.8rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); padding: 8px; }
 </style>
@@ -293,35 +297,92 @@ textarea.record { width: 100%; min-height: 140px; white-space: pre; overflow-x: 
 </div>
 
 <script id="havi-pack" type="text/plain">__HAVI_PACK__</script>
+<script id="sb-data" type="application/json">__SB_DATA__</script>
 <script>
-const WASM_B64 = "__WASM_B64__";
+// Built into the page (gui/build.py): the Flightline versions it offers, each engine as
+// gzipped WebAssembly ("ref" is the page's own engine, which keeps the game and reads
+// records), and the trained networks.
+const SB_DATA = JSON.parse(document.getElementById("sb-data").textContent);
+async function unpack(b64) {
+  const z = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  return new Uint8Array(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+}
 
 // ------------------------------------------------------------ engine glue
-async function makeEngine(mod) {
+async function makeEngine(mod, files) {
+  // files: { "eval.bin": Uint8Array, ... } served as the folder /models (the trained networks).
   let inst;
   const mem = () => new DataView(inst.exports.memory.buffer);
+  const u8 = () => new Uint8Array(inst.exports.memory.buffer);
+  const names = files ? Object.keys(files) : [], DIR = "/models", open = {};
+  let nextFd = 4;
   const wasi = {
     fd_write: (fd, iovs, n, nw) => { mem().setUint32(nw, 0, true); return 0; },
-    fd_close: () => 0, fd_seek: () => 0, fd_fdstat_get: () => 8,
-    fd_prestat_get: () => 8, fd_prestat_dir_name: () => 8,
     proc_exit: (c) => { throw new Error("engine exited " + c); },
     environ_sizes_get: (a, b) => { mem().setUint32(a, 0, true); mem().setUint32(b, 0, true); return 0; },
     environ_get: () => 0,
+    // One folder (fd 3) when there are files to serve; none otherwise.
+    fd_prestat_get: (fd, buf) => { if (fd !== 3 || !names.length) return 8; mem().setUint8(buf, 0); mem().setUint32(buf + 4, DIR.length, true); return 0; },
+    fd_prestat_dir_name: (fd, p, len) => { if (fd !== 3 || !names.length) return 8; for (let i = 0; i < len && i < DIR.length; i++) u8()[p + i] = DIR.charCodeAt(i); return 0; },
+    fd_fdstat_get: (fd, buf) => {
+      if (!(fd === 3 && names.length) && !open[fd]) return 8;
+      const m = mem();
+      m.setUint8(buf, fd === 3 ? 3 : 4); m.setUint16(buf + 2, 0, true);
+      m.setBigUint64(buf + 8, 0xffffffffffffffffn, true); m.setBigUint64(buf + 16, 0xffffffffffffffffn, true);
+      return 0;
+    },
+    path_open: (dirfd, dirflags, p, len, oflags, rb, ri, fdflags, out) => {
+      if (dirfd !== 3) return 8;
+      let name = ""; for (let i = 0; i < len; i++) name += String.fromCharCode(u8()[p + i]);
+      name = name.replace(/^\.?\//, "");
+      if (!files || !files[name]) return 44;
+      open[nextFd] = { data: files[name], pos: 0 };
+      mem().setUint32(out, nextFd++, true);
+      return 0;
+    },
+    fd_filestat_get: (fd, buf) => {
+      const f = open[fd]; if (!f) return 8;
+      const m = mem(); for (let i = 0; i < 64; i += 8) m.setBigUint64(buf + i, 0n, true);
+      m.setUint8(buf + 16, 4); m.setBigUint64(buf + 24, 1n, true); m.setBigUint64(buf + 32, BigInt(f.data.length), true);
+      return 0;
+    },
+    fd_read: (fd, iovs, n, nread) => {
+      const f = open[fd]; if (!f) return 8;
+      let total = 0;
+      for (let i = 0; i < n; i++) {
+        const ptr = mem().getUint32(iovs + 8 * i, true), len = mem().getUint32(iovs + 8 * i + 4, true);
+        const k = Math.min(len, f.data.length - f.pos);
+        u8().set(f.data.subarray(f.pos, f.pos + k), ptr);
+        f.pos += k; total += k;
+        if (k < len) break;
+      }
+      mem().setUint32(nread, total, true);
+      return 0;
+    },
+    fd_seek: (fd, off, whence, out) => {
+      const f = open[fd]; if (!f) return 0;
+      const base = whence === 0 ? 0 : whence === 1 ? f.pos : f.data.length;
+      f.pos = Math.max(0, base + Number(off));
+      mem().setBigUint64(out, BigInt(f.pos), true);
+      return 0;
+    },
+    fd_close: (fd) => { delete open[fd]; return 0; },
   };
   const imports = { wasi_snapshot_preview1: new Proxy(wasi, { get: (t, k) => (k in t ? t[k] : () => 52) }) };
   inst = await WebAssembly.instantiate(mod, imports);
   if (inst.exports._initialize) inst.exports._initialize();
   const enc = new TextEncoder(), dec = new TextDecoder();
+  const str = (r) => { const u = u8(); let e = r; while (u[e]) e++; return dec.decode(u.subarray(r, e)); };
   return {
+    // The trained networks, if this engine was given them: returns what was loaded.
+    models() { return names.length && inst.exports.sb_models ? str(inst.exports.sb_models()) : ""; },
     cmd(s) {
       const b = enc.encode(s + "\0");
       const p = inst.exports.sb_alloc(b.length);
-      new Uint8Array(inst.exports.memory.buffer, p, b.length).set(b);
+      u8().set(b, p);
       const r = inst.exports.sb_command(p);
       inst.exports.sb_free(p);
-      const u = new Uint8Array(inst.exports.memory.buffer);
-      let e = r; while (u[e]) e++;
-      return JSON.parse(dec.decode(u.subarray(r, e)));
+      return JSON.parse(str(r));
     },
   };
 }
@@ -334,14 +395,25 @@ ${HAVI_PACK}
 const HAVI = { current: [HaviCurrent, AdapterNew], shipped: [HaviShipped, AdapterOld], fixed: [HaviFixed, AdapterOld] };
 AdapterNew.haviInit(HaviCurrent);  // match equity table: the baseline its GameRoom falls back to
 function haviChoose(v, st, opts) { const [H, A] = HAVI[v] || HAVI.current; return A.haviChoose(H, st, opts); }
-let modReady;
+// Compiled engines: "ref" (the page's own, the referee) and one per Flightline version sent here.
+const mods = {};
+let MODELS = null;  // the trained networks: { "eval.bin": bytes, ... }
+// A fresh engine of one version, set up as a bot: N- (no networks, by chips), N (the networks,
+// by chips) or N+ (the networks, by game equity).
+async function searcher(e) {
+  if (!mods[e.v]) throw new Error("Flightline version " + e.v + " is not loaded");
+  const trained = e.bot !== "nminus" && MODELS;
+  const eng = await makeEngine(await mods[e.v], trained ? MODELS : null);
+  if (trained) eng.models();
+  if (e.bot === "nplus") eng.cmd("equity on");
+  return eng;
+}
 onmessage = async (e) => {
   const m = e.data;
-  if (m.type === "init") { modReady = WebAssembly.compile(m.bytes); await modReady; return; }
+  if (m.type === "init") { for (const k in m.mods) mods[k] = WebAssembly.compile(m.mods[k]); if (m.models) MODELS = m.models; return; }
   if (m.type === "run") {
-    const mod = await modReady;
     for (let i = 0; i < m.cmds.length; i++) {
-      const eng = await makeEngine(mod);
+      const eng = await searcher(m.eng);
       for (const c of m.log) eng.cmd(c);
       const t0 = performance.now();
       const r = eng.cmd(m.cmds[i]);
@@ -350,17 +422,15 @@ onmessage = async (e) => {
     }
   }
   if (m.type === "havi") {
-    const mod = await modReady;
-    const eng = await makeEngine(mod);
+    const eng = await makeEngine(await mods.ref);
     for (const c of m.log) eng.cmd(c);
     const t0 = performance.now();
     const move = haviChoose(m.version, eng.cmd("state " + m.seat), { limitMs: m.limitMs });
     postMessage({ type: "result", id: m.id, final: true, r: { ok: true, move, ms: Math.round(performance.now() - t0) } });
   }
   if (m.type === "series") {
-    const mod = await modReady;
     for (let g = 0; g < m.games; g++) {
-      const eng = await makeEngine(mod);
+      const eng = await makeEngine(await mods.ref);
       const ourSeat = g % 2 === 0 ? 1 : 2;
       let S = eng.cmd("arena " + (m.seed + g)), start = [30, 30], nets = [], moves = 0;
       const clog = ["arena " + (m.seed + g)];
@@ -372,13 +442,18 @@ onmessage = async (e) => {
         let mv;
         if (who !== ourSeat) mv = haviChoose(m.version, eng.cmd("state " + who), { limitMs: m.limitMs });
         else if (m.api) {
-          // Desktop app: the native engine with the trained models plays our side.
+          // Desktop app: the native engine (the chosen version and bot) plays our side.
           let r;
           try { r = await (await fetch(m.api, { method: "POST", body: [choice, ...clog].join(String.fromCharCode(10)) })).json(); }
           catch (err) { postMessage({ type: "series", id: m.id, error: "Lost contact with the engine. Restart the app." }); return; }
           if (!r.ok) { postMessage({ type: "series", id: m.id, error: r.error || "engine error" }); return; }
           mv = r.move;
-        } else mv = eng.cmd(choice).move;
+        } else {
+          // Browser: a fresh engine of the chosen version and bot, given the game so far.
+          const se = await searcher(m.eng);
+          for (const c of clog) se.cmd(c);
+          mv = se.cmd(choice).move;
+        }
         const n = eng.cmd("move " + mv);
         clog.push("move " + mv);
         if (!n.ok) { postMessage({ type: "series", id: m.id, error: "Seat " + who + " made an illegal move: " + mv }); return; }
@@ -409,26 +484,47 @@ const EXAMPLE_LOG = ["new 1", "hand 66 65 10 20 30 40 50 lead 1", "move 66", "mo
 const STORE_KEY = "sb-engine-v1";
 
 let wasmBytes, wasmModule, engine, worker = null, workerBusy = false, jobId = 0, botTimer = null;
+// Flightline: which version and which bot does the searching. The versions come from the page
+// (browser) or from the app (which has them compiled in).
+let VERSIONS = SB_DATA.versions.slice(), TRAINED = false, MODELS_NOTE = "";
+const verBytes = {};   // browser: each version's engine, unpacked when first chosen
+let modelFiles = null; // browser: the trained networks
+const BOTS = [["nminus", "N−", "No trained networks: the classic evaluation and calibrated bidding, by chips"],
+  ["n", "N", "The trained networks (evaluation, bidding, info-set), playing by chips"],
+  ["nplus", "N+", "The trained networks, playing and bidding by game equity (the chance of winning the game)"]];
+const botName = (b) => "Flightline " + (BOTS.find((x) => x[0] === b) || BOTS[0])[1];
+const engineLabel = (e) => botName((e || ui).bot) + ((e || ui).ver === "ref" ? "" : ` v${(e || ui).ver}`);
+const engSel = () => ({ v: ui.ver, bot: ui.bot });
+const apiRun = (e) => `/api/run?v=${encodeURIComponent((e || ui).ver || ui.ver)}&bot=${(e || ui).bot}`;
+// What the engine's numbers are in. N- and N: chips for the rest of the hand. N+: game equity,
+// in points of game win chance against an even game (0 is even, +50 a certain win for Seat 1).
+const isEq = (r) => !!r && r.unit === "equity";
+const unitWord = (r) => (isEq(r) ? "points" : "chips");
+const unitNote = (r) => (isEq(r) ? "Game equity: points of game win chance, where 0 is an even game and 50 a certain win" : "Chips for the rest of this hand");
 let log = [], S = null;
 const ui = {
   example: false, dealing: false, choosingSeat: false, picker: null, pending: null,
   sel: new Set(), oppSel: new Set(), dealWho: "me", leader: 0, bid: 3, level: "standard", analysis: null, error: "", info: "",
   showRecord: false, revealSkipped: false, hints: false, botThinking: false,
   arenaCfg: { ourSeat: 1, version: "current", haviRev: 2, haviMs: 1000, delay: 700 }, arenaPaused: false, thinkingSeat: 0,
-  series: null, seriesGames: 10, evalBar: false, barEval: null, barLabel: "",
+  series: null, seriesGames: 10, evalBar: false, barEval: null, barLabel: "", barUnit: "chips",
+  bot: "nminus", ver: SB_DATA.default,
 };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const seatName = (seat) => (S && S.arena ? (seat === ui.arenaCfg.ourSeat ? "SB Engine" : "HaviEngine")
+// A replay of a record that names its players uses those names.
+const seatName = (seat) => (RP && RP.names && RP.names[seat] ? RP.names[seat] : S && S.arena ? (seat === ui.arenaCfg.ourSeat ? "Flightline" : "HaviEngine")
   : S && seat === S.me ? "You" : S && S.match ? "Engine" : "Opponent");
-const oppName = () => (S && S.arena ? seatName(3 - S.me) : S && S.match ? "Engine" : "Opponent");
+const oppName = () => (RP && RP.names && S && RP.names[3 - S.me] ? RP.names[3 - S.me] : S && S.arena ? seatName(3 - S.me) : S && S.match ? "Engine" : "Opponent");
 const seatVar = (seat) => (seat === 1 ? "--seat1" : "--seat2");
 const prettyEnd = (e) => String(e || "").replace(/end domino (\d)/, (_, n) => `${seatName(+n)} went out`).replace("end blocked", "Blocked");
 const fmt = (x, d = 2) => (x >= 0 ? "+" : "−") + Math.abs(x).toFixed(d);
 
+// What is kept between visits: the game (as its command log) and the settings.
+const savedState = () => ({ bidUnits: "points", log, level: ui.level, example: ui.example, hints: ui.hints, arenaCfg: ui.arenaCfg, evalBar: ui.evalBar, bot: ui.bot, ver: ui.ver });
 function save() {
-  try { localStorage.setItem(STORE_KEY, JSON.stringify({ bidUnits: "points", log, level: ui.level, example: ui.example, hints: ui.hints, arenaCfg: ui.arenaCfg, evalBar: ui.evalBar })); } catch (e) {}
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(savedState())); } catch (e) {}
 }
 function load() {
   try {
@@ -515,7 +611,13 @@ function startWorker() {
     if (m.type === "result" && m.id === jobId) { if (m.final) workerBusy = false; onJob(m.r, m.final); }
   };
   worker.onerror = () => { workerBusy = false; onJob({ ok: false, error: "The engine stopped unexpectedly." }, true); };
-  worker.postMessage({ type: "init", bytes: wasmBytes.buffer.slice(0) });
+  worker.postMessage(workerInit());
+}
+// What a new worker needs: the referee, and in the browser the chosen version and the networks.
+function workerInit() {
+  const mods = { ref: wasmBytes.buffer.slice(0) };
+  if (!NATIVE && ui.ver !== "ref" && verBytes[ui.ver]) mods[ui.ver] = verBytes[ui.ver].buffer.slice(0);
+  return { type: "init", mods, models: NATIVE ? null : modelFiles };
 }
 let onJob = () => {};
 // Run engine commands on a fresh copy of the game (worker, or the native engine in the desktop app).
@@ -527,7 +629,7 @@ function runJob(cmds, handler) {
       for (let i = 0; i < cmds.length; i++) {
         try {
           const t0 = performance.now();
-          const res = await fetch("/api/run", { method: "POST", body: cmds[i] + "\n" + log.join("\n") });
+          const res = await fetch(apiRun(), { method: "POST", body: cmds[i] + "\n" + log.join("\n") });
           const r = await res.json();
           r.ms = Math.round(performance.now() - t0);
           if (id !== jobId) return;
@@ -539,7 +641,7 @@ function runJob(cmds, handler) {
   }
   if (workerBusy) { worker.terminate(); startWorker(); }
   workerBusy = true;
-  worker.postMessage({ type: "run", id, log: log.slice(), cmds });
+  worker.postMessage({ type: "run", id, log: log.slice(), cmds, eng: engSel() });
 }
 
 const haviLabel = (v) => ({ current: "current (5d092f9)", shipped: "old 3a45a1c, as shipped", fixed: "old 3a45a1c, sign fix" }[v] || v);
@@ -555,9 +657,9 @@ function startSeries() {
   stopSeries();
   const url = URL.createObjectURL(new Blob([WORKER_SRC], { type: "text/javascript" }));
   seriesWorker = new Worker(url);
-  seriesWorker.postMessage({ type: "init", bytes: wasmBytes.buffer.slice(0) });
+  seriesWorker.postMessage(workerInit());
   const lv = LEVELS[ui.level];
-  ui.series = { games: [], total: ui.seriesGames, running: true, error: "", cfg: { level: lv.label, version: ui.arenaCfg.version, haviMs: ui.arenaCfg.haviMs }, t0: Date.now() };
+  ui.series = { games: [], total: ui.seriesGames, running: true, error: "", cfg: { level: lv.label, engine: engineLabel(), unit: ui.bot === "nplus" ? "equity" : "chips", version: ui.arenaCfg.version, haviMs: ui.arenaCfg.haviMs }, t0: Date.now() };
   seriesWorker.onmessage = (e) => {
     const m = e.data;
     if (m.type !== "series" || !ui.series) return;
@@ -567,7 +669,7 @@ function startSeries() {
     if (m.done || m.error) renderActions();  // flips Stop back to Run on the new-game screen
     renderEngine();
   };
-  seriesWorker.postMessage({ type: "series", id: 1, games: ui.seriesGames, dets: lv.dets, nodes: lv.nodes, version: ui.arenaCfg.version, limitMs: ui.arenaCfg.haviMs, seed: Math.floor(Math.random() * 1e9), api: NATIVE ? location.origin + "/api/run" : null });
+  seriesWorker.postMessage({ type: "series", id: 1, games: ui.seriesGames, dets: lv.dets, nodes: lv.nodes, version: ui.arenaCfg.version, limitMs: ui.arenaCfg.haviMs, seed: Math.floor(Math.random() * 1e9), eng: engSel(), api: NATIVE ? location.origin + apiRun() : null });
   renderEngine();
 }
 function stopSeries() {
@@ -585,10 +687,10 @@ function seriesHTML() {
   const mean = nets.length ? nets.reduce((a, b) => a + b, 0) / nets.length : 0;
   const sd = nets.length > 1 ? Math.sqrt(nets.reduce((a, b) => a + (b - mean) ** 2, 0) / (nets.length - 1)) : 0;
   h += `<table class="moves"><tr><td>Games</td><td class="v num">${g.length} / ${sr.total}${sr.running ? ' <span class="thinking"><i></i></span>' : ""}</td></tr>
-    <tr><td>SB Engine wins</td><td class="v num">${wins}–${g.length - wins}${g.length ? ` (${Math.round((100 * wins) / g.length)}%)` : ""}</td></tr>
-    <tr><td>SB Engine chips per hand</td><td class="v num">${nets.length ? fmt(mean) + ` ± ${(sd / Math.sqrt(nets.length)).toFixed(2)}` : "–"}</td></tr>
+    <tr><td>Flightline wins</td><td class="v num">${wins}–${g.length - wins}${g.length ? ` (${Math.round((100 * wins) / g.length)}%)` : ""}</td></tr>
+    <tr><td>Flightline chips per hand</td><td class="v num">${nets.length ? fmt(mean) + ` ± ${(sd / Math.sqrt(nets.length)).toFixed(2)}` : "–"}</td></tr>
     <tr><td>Hands played</td><td class="v num">${nets.length}</td></tr></table>
-    <p class="stats">SB Engine ${sr.cfg.level} vs HaviEngine (${haviLabel(sr.cfg.version)}) at ${sr.cfg.haviMs} ms · ${Math.round((Date.now() - sr.t0) / 1000)} s</p>`;
+    <p class="stats">${esc(sr.cfg.engine)} ${sr.cfg.level} vs HaviEngine (${haviLabel(sr.cfg.version)}) at ${sr.cfg.haviMs} ms · ${Math.round((Date.now() - sr.t0) / 1000)} s</p>`;
   if (sr.error) h += `<div class="notice">${esc(sr.error)}</div>`;
   return h;
 }
@@ -598,21 +700,22 @@ const bar = { worker: null, busy: false, id: 0 };
 function barRun(cmd, handler) {
   const id = ++bar.id;
   if (NATIVE) {
-    fetch("/api/run", { method: "POST", body: cmd + "\n" + log.join("\n") }).then((r) => r.json()).then((r) => { if (id === bar.id) handler(r); }).catch(() => {});
+    fetch(apiRun(), { method: "POST", body: cmd + "\n" + log.join("\n") }).then((r) => r.json()).then((r) => { if (id === bar.id) handler(r); }).catch(() => {});
     return;
   }
   if (!bar.worker || bar.busy) {
     if (bar.worker) bar.worker.terminate();
     bar.worker = new Worker(URL.createObjectURL(new Blob([WORKER_SRC], { type: "text/javascript" })));
-    bar.worker.postMessage({ type: "init", bytes: wasmBytes.buffer.slice(0) });
+    bar.worker.postMessage(workerInit());
     bar.worker.onmessage = (e) => { const m = e.data; if (m.type === "result" && m.id === bar.id && m.final) { bar.busy = false; handler(m.r); } };
   }
   bar.busy = true;
-  bar.worker.postMessage({ type: "run", id, log: log.slice(), cmds: [cmd] });
+  bar.worker.postMessage({ type: "run", id, log: log.slice(), cmds: [cmd], eng: engSel() });
 }
 
 function setBarFrom(r) {
   if (!r || r.ok === false) return;
+  ui.barUnit = r.unit || "chips";
   if (r.kind === "bid") { ui.barEval = null; ui.barLabel = "bid"; }
   else { ui.barEval = r.eval; ui.barLabel = ""; }
   renderBar();
@@ -624,11 +727,13 @@ function renderBar() {
   el.hidden = !show;
   if (!show) return;
   const v = ui.barEval;
-  const frac = v == null ? 0.5 : 0.5 + 0.5 * Math.tanh(v / 6);
+  // Chips: squashed, about 6 chips to two thirds of the way. Game equity: the win chance itself.
+  const eq = ui.barUnit === "equity";
+  const frac = v == null ? 0.5 : eq ? 0.5 + Math.max(-50, Math.min(50, v)) / 100 : 0.5 + 0.5 * Math.tanh(v / 6);
   $("vbar-fill").style.height = (frac * 100).toFixed(1) + "%";
   el.className = "vbar " + (v != null && v < 0 ? "s2" : "s1");
   $("vbar-num").textContent = v == null ? (ui.barLabel || "") : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(1);
-  el.setAttribute("aria-label", v == null ? "Evaluation pending" : `Evaluation ${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(1)} chips, favors Seat ${v >= 0 ? 1 : 2}`);
+  el.setAttribute("aria-label", v == null ? "Evaluation pending" : `Evaluation ${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(1)} ${eq ? "points of game win chance" : "chips"}, favors Seat ${v >= 0 ? 1 : 2}`);
 }
 
 function analyzable() { return S && S.started && S.handNumber > 0 && (S.phase === "play" || S.phase === "bidding"); }
@@ -776,7 +881,7 @@ function renderBoard() {
   const c = L.count;
   if (S.phase === "bidding") {
     hud.innerHTML = `<span>${oppName()} <b class="num">${S.oppCount}</b> tiles</span><span>Boneyard <b class="num">${S.boneyard}</b></span>`;
-    box.innerHTML = `<p style="color: var(--felt-muted); text-align: center; max-width: 40ch">Bidding for the lead.${S.bid.by ? ` ${seatName(S.bid.by)} ${S.bid.by === S.me ? "are" : "is"} high at ${S.bid.current * 5}.` : ""}</p>`;
+    box.innerHTML = `<p style="color: var(--felt-muted); text-align: center; max-width: 40ch">Bidding for the lead.${S.bid.by ? ` ${seatName(S.bid.by)} ${seatName(S.bid.by) === "You" ? "are" : "is"} high at ${S.bid.current * 5}.` : ""}</p>`;
     return;
   }
   hud.innerHTML = `<span class="count">Count <b class="num">${c}</b>${c > 0 && c % 5 === 0 ? ' <span class="scores">scores ' + c + "</span>" : ""}</span>
@@ -870,8 +975,8 @@ function renderActions() {
         <div class="row"><button class="btn primary" data-act="match" data-seat="1">Play as Seat 1 (blue)</button><button class="btn red" data-act="match" data-seat="2">Play as Seat 2 (red)</button></div></div>
       <div class="choice"><h3>Analyze a game at the table</h3><p>Enter your tiles and each move as it happens. The engine advises from your seat and works out what it can't see.</p>
         <div class="row"><button class="btn" data-act="new" data-seat="1">I'm Seat 1 (blue)</button><button class="btn" data-act="new" data-seat="2">I'm Seat 2 (red)</button></div></div>
-      <div class="choice"><h3>Bot vs bot</h3><p>The SB Engine plays HaviEngine. Watch a game here, or run a series of whole games with no animation (results in the engine panel).</p>
-        <div class="row"><span class="hint">SB Engine sits at</span><button class="btn small ${ui.arenaCfg.ourSeat === 1 ? "on" : ""}" data-act="arena-seat" data-seat="1">Seat 1</button><button class="btn small ${ui.arenaCfg.ourSeat === 2 ? "on" : ""}" data-act="arena-seat" data-seat="2">Seat 2</button></div>
+      <div class="choice"><h3>Bot vs bot</h3><p>Flightline plays HaviEngine. Watch a game here, or run a series of whole games with no animation (results in the engine panel).</p>
+        <div class="row"><span class="hint">Flightline sits at</span><button class="btn small ${ui.arenaCfg.ourSeat === 1 ? "on" : ""}" data-act="arena-seat" data-seat="1">Seat 1</button><button class="btn small ${ui.arenaCfg.ourSeat === 2 ? "on" : ""}" data-act="arena-seat" data-seat="2">Seat 2</button></div>
         ${haviOptions()}
         <div class="row"><button class="btn primary" data-act="arena">Watch a game</button></div>
         <div class="row"><span class="hint">Series games</span>${[10, 50, 200].map((n) => `<button class="btn small ${ui.seriesGames === n ? "on" : ""}" data-act="series-games" data-n="${n}">${n}</button>`).join("")}
@@ -889,7 +994,7 @@ function renderActions() {
       : ph === "handover" ? `${S.lastEnd === "domino" ? seatName(S.jockey) + " went out" : "The hand blocked"}. Next hand shortly.`
       : ui.arenaPaused ? "Paused" : ui.thinkingSeat ? `${seatName(ui.thinkingSeat)} is thinking` : `${seatName(S.toMove)} to act`;
     h += `<h2>${esc(status)}</h2>
-      <p>Seat 1: ${seatName(1)} · Seat 2: ${seatName(2)}. SB Engine strength: ${LEVELS[ui.level].label}. HaviEngine: ${haviLabel(ui.arenaCfg.version)}, ${ui.arenaCfg.haviMs} ms per move.</p>
+      <p>Seat 1: ${seatName(1)} · Seat 2: ${seatName(2)}. ${esc(engineLabel())}, ${LEVELS[ui.level].label}. HaviEngine: ${haviLabel(ui.arenaCfg.version)}, ${ui.arenaCfg.haviMs} ms per move.</p>
       <div class="row">
         ${ph === "gameover" ? '<button class="btn primary" data-act="arena">Next game</button><button class="btn" data-act="replay">Replay</button>' : ui.arenaPaused ? '<button class="btn primary" data-act="arena-resume">Resume</button><button class="btn" data-act="arena-step">Step</button>' : '<button class="btn" data-act="arena-pause">Pause</button>'}
         <span class="levels" role="group" aria-label="Speed">${[["Fast", 150], ["Normal", 700], ["Slow", 1600]].map(([l, d]) => `<button class="${ui.arenaCfg.delay === d ? "on" : ""}" data-act="arena-speed" data-delay="${d}">${l}</button>`).join("")}</span>
@@ -1020,17 +1125,52 @@ function renderActions() {
   el.innerHTML = h;
 }
 
+// Which Flightline does the searching: the bot (N-, N, N+) and the version.
+function pickerHTML() {
+  const bots = BOTS.map(([k, l, t]) => `<button class="${ui.bot === k ? "on" : ""}" data-act="bot" data-bot="${k}" title="${esc(t)}"${k !== "nminus" && !TRAINED ? ' disabled aria-disabled="true"' : ""} aria-pressed="${ui.bot === k}">${l}</button>`).join("");
+  const vers = VERSIONS.map((v) => `<button class="${ui.ver === v.v ? "on" : ""}" data-act="ver" data-ver="${esc(v.v)}" title="${esc(v.what)}" aria-pressed="${ui.ver === v.v}">${esc(v.v === "ref" ? "this page" : v.v)}</button>`).join("");
+  const cur = VERSIONS.find((v) => v.v === ui.ver), bot = BOTS.find((b) => b[0] === ui.bot);
+  return `<div class="enginepick"><span class="hint">Flightline</span><span class="levels" role="group" aria-label="Flightline bot">${bots}</span>
+    <span class="hint">Version</span><span class="levels" role="group" aria-label="Flightline version">${vers}</span></div>
+    <p class="hint picknote"><b>${esc(engineLabel())}</b>. ${esc(bot ? bot[2] : "")}.${cur ? ` Version${cur.v === "ref" ? "" : " " + esc(cur.v)}: ${esc(cur.what)}.` : ""}${!TRAINED ? " N and N+ need the trained networks, which this copy does not have." : MODELS_NOTE && ui.bot !== "nminus" ? ` Networks: ${esc(MODELS_NOTE)}.` : ""}</p>`;
+}
+// Change the bot or the version. In the browser the new version's engine is unpacked first and
+// the workers start again with it.
+let pickBusy = false;
+async function pickEngine(bot, ver) {
+  if (pickBusy || (bot === ui.bot && ver === ui.ver)) return;
+  if (!VERSIONS.some((v) => v.v === ver)) return;
+  if (bot !== "nminus" && !TRAINED) return;
+  pickBusy = true;
+  try {
+    if (!NATIVE && !verBytes[ver]) {
+      if (!SB_DATA.wasm[ver]) { ui.error = `Flightline version ${ver} is not in this page.`; render(); return; }
+      verBytes[ver] = await unpack(SB_DATA.wasm[ver]);
+    }
+    ui.bot = bot; ui.ver = ver;
+    save();
+    ++jobId;  // drop answers from the engine chosen before
+    if (!NATIVE) {
+      worker.terminate(); workerBusy = false; startWorker();
+      if (bar.worker) { bar.worker.terminate(); bar.worker = null; bar.busy = false; }
+      if (rv.worker) { rv.worker.terminate(); rv.worker = null; }
+    }
+    ui.analysis = null; ui.barEval = null;
+    if (RP) { RP.busy = null; rpBar(); render(); rpPump(); } else { render(); analyze(); }
+  } finally { pickBusy = false; }
+}
+
 function renderEngine() {
   const el = $("engine");
   const lvButtons = Object.entries(LEVELS).map(([k, v]) => `<button class="${ui.level === k ? "on" : ""}" data-act="level" data-level="${k}">${v.label}</button>`).join("");
-  let h = `<div class="row" style="justify-content: space-between"><h2>Engine</h2><span class="levels" role="group" aria-label="Search depth">${lvButtons}</span></div>`;
+  let h = `<div class="row" style="justify-content: space-between"><h2>Engine</h2><span class="levels" role="group" aria-label="Search depth">${lvButtons}</span></div>${pickerHTML()}`;
   if (RP) { el.innerHTML = h + rpEngineHTML(); return; }
   const A = ui.analysis;
   if ((S && S.arena) || ui.series) {
-    h += `<p>Strength sets how hard the SB Engine searches in bot games.</p>${seriesHTML()}`;
+    h += `<p>Strength sets how hard Flightline searches in bot games.</p>${seriesHTML()}`;
     el.innerHTML = h; return;
   }
-  if (S && S.match) h += `<div class="row"><span class="hint">Engine strength: ${LEVELS[ui.level].label}.</span><button class="btn small ${ui.hints ? "on" : ""}" data-act="hints">${ui.hints ? "Hide hints" : "Show hints"}</button></div>`;
+  if (S && S.match) h += `<div class="row"><span class="hint">${esc(engineLabel())}, ${LEVELS[ui.level].label}.</span><button class="btn small ${ui.hints ? "on" : ""}" data-act="hints">${ui.hints ? "Hide hints" : "Show hints"}</button></div>`;
   if (S && S.match && !ui.hints) {
     h += `<p>Hints are off while you play the engine. Turn them on to see its read of your options.</p>`;
     el.innerHTML = h; return;
@@ -1043,12 +1183,14 @@ function renderEngine() {
   if (!A || A.pending) { h += `<span class="thinking"><i></i>Thinking</span>`; el.innerHTML = h; return; }
   if (A.ok === false) { h += `<div class="notice">${esc(A.error || "Analysis failed.")}</div>`; el.innerHTML = h; return; }
 
-  const status = A.final ? `<span class="stats">${A.stats.models ? esc(A.stats.models) + " · " : ""}${A.stats.dets} deals · depth ${A.stats.depth.toFixed(1)} · ${(A.stats.nodes / 1000).toFixed(0)}k nodes · ${A.ms} ms</span>` : `<span class="thinking"><i></i>Searching deeper</span>`;
-  // One evaluation for everyone: chips for the rest of the hand, + favors Seat 1 (blue), - favors Seat 2 (red).
+  const status = A.final ? `<span class="stats">${esc(engineLabel())} · ${A.stats.models ? esc(A.stats.models) + " · " : ""}${A.stats.dets} deals · depth ${A.stats.depth.toFixed(1)} · ${(A.stats.nodes / 1000).toFixed(0)}k nodes · ${A.ms} ms</span>` : `<span class="thinking"><i></i>Searching deeper</span>`;
+  // One evaluation for everyone, + favors Seat 1 (blue), - favors Seat 2 (red): chips for the rest
+  // of the hand, or with N+ game equity (points of game win chance, -50 to +50).
   const seatOf = (v) => (v >= 0 ? 1 : 2);
+  const R = isEq(A) ? 50 : 10;
   const bar = (v) => {
-    const c = Math.max(-10, Math.min(10, v)), pct = Math.abs(c) * 5;
-    return `<div class="evalbar" aria-hidden="true"><span style="${c >= 0 ? "left: 50%" : `left: ${50 - pct}%`}; width: ${pct}%; background: var(${seatVar(seatOf(c))})"></span></div><div class="evalscale"><span>Seat 2 · −10</span><span>0</span><span>+10 · Seat 1</span></div>`;
+    const c = Math.max(-R, Math.min(R, v)), pct = (Math.abs(c) * 50) / R;
+    return `<div class="evalbar" aria-hidden="true"><span style="${c >= 0 ? "left: 50%" : `left: ${50 - pct}%`}; width: ${pct}%; background: var(${seatVar(seatOf(c))})"></span></div><div class="evalscale"><span>Seat 2 · −${R}</span><span>0</span><span>+${R} · Seat 1</span></div>`;
   };
   const favors = (v) => Math.abs(v) < 0.05 ? "Even" : `Favors Seat ${seatOf(v)} (${seatName(seatOf(v))})`;
   const evnum = (v) => `<span class="evalnum" style="color: var(${Math.abs(v) < 0.05 ? "--ink" : seatVar(seatOf(v))})">${fmt(v, 1)}</span>`;
@@ -1057,16 +1199,16 @@ function renderEngine() {
     const mineToAct = S.toMove === S.me;
     h += `<div class="evalhead">${evnum(A.seat1Leads)}<span class="hint">if Seat 1 leads · ${evnum(A.seat2Leads).replace("evalnum", "evalnum small")} if Seat 2 leads</span></div>
       ${bar(A.seat1Leads)}${bar(A.seat2Leads)}
-      <table class="moves"><tr><td>Lead is worth to you</td><td class="v num">${A.leadValue.toFixed(2)} chips</td></tr><tr><td>Your walk-away bid</td><td class="v num">${A.walkAway * 5}</td></tr></table>
+      <table class="moves"><tr><td>Lead is worth to you</td><td class="v num">${A.leadValue.toFixed(2)} ${unitWord(A)}</td></tr><tr><td>Your walk-away bid</td><td class="v num">${A.walkAway * 5}</td></tr></table>
       ${handHTML(A.hand1, "If Seat 1 leads")}${handHTML(A.hand2, "If Seat 2 leads")}
       ${A.full && A.full.seat1Leads != null ? `<div class="card"><h3>All tiles visible</h3><div class="evalhead">${evnum(A.full.seat1Leads, true)}<span class="hint">if Seat 1 leads</span></div><div class="evalhead">${evnum(A.full.seat2Leads, true)}<span class="hint">if Seat 2 leads</span></div>${handHTML(A.full.hand1, "If Seat 1 leads")}${handHTML(A.full.hand2, "If Seat 2 leads")}</div>` : ""}
       ${A.suggestion && mineToAct ? `<div class="row"><span>Suggested:</span><button class="btn primary mono" data-act="play-move" data-n="${esc(A.suggestion)}">${esc(A.suggestion === "b0" ? "pass (b0)" : A.suggestion === "a" ? "accept" : A.suggestion)}</button></div>` : ""}
-      <p class="hint">Chips for the rest of this hand. + favors Seat 1, − favors Seat 2.</p>
+      <p class="hint">${unitNote(A)}. + favors Seat 1, − favors Seat 2.</p>
       ${status}`;
   } else {
     const ev = A.eval;
     h += `<div class="evalhead">${evnum(ev)}<span class="hint">${favors(ev)}</span></div>${bar(ev)}
-      <p class="hint">Chips expected over the rest of this hand. + favors Seat 1, − favors Seat 2.</p>${handHTML(A.hand)}`;
+      <p class="hint">${isEq(A) ? unitNote(A) : "Chips expected over the rest of this hand"}. + favors Seat 1, − favors Seat 2.</p>${handHTML(A.hand)}`;
     if (A.full && A.full.eval != null) h += `<div class="card"><h3>All tiles visible</h3><div class="evalhead">${evnum(A.full.eval, true)}<span class="hint">${favors(A.full.eval)}</span></div>${handHTML(A.full.hand)}<p class="hint">Both hands known; draws are random picks from the boneyard.</p></div>`;
     if (A.kind === "moves") {
       const good = (v) => (S.me === 1 ? v : -v);
@@ -1094,7 +1236,7 @@ function renderHistory() {
     h += `<div class="hand-log">` + RP.full.history.map((hd, hi) => `<h3>${esc(hd.header.replace(/^#(\d+)/, "Hand $1 ·").replace("lead", "lead seat").replace("jockey", "jockey seat"))}</h3>
       <div class="mv">${hd.moves.map((m, k) => {
         const L = byPos[hi + ":" + k], g = L != null ? rpGrade(L) : null;
-        const dot = g && (g.cls === "inacc" || g.cls === "mistake" || g.cls === "blunder") ? `<i class="gd ${g.cls}" title="${g.label}, ${g.loss.toFixed(2)} chips"></i>` : "";
+        const dot = g && (g.cls === "inacc" || g.cls === "mistake" || g.cls === "blunder") ? `<i class="gd ${g.cls}" title="${g.label}, ${g.loss.toFixed(2)} ${g.unit}"></i>` : "";
         return `<span class="go ${L === RP.pos ? "cur" : ""}" style="--c: var(${seatVar(m.seat)})" data-act="rp-go" data-pos="${L}" title="${seatName(m.seat)}: ${esc(m.n)}">${esc(m.n)}${m.pts ? `<em>+${m.pts}</em>` : ""}${dot}</span>`;
       }).join("")}</div>${hd.end ? `<div class="endline">${esc(prettyEnd(hd.end))}</div>` : ""}`).join("") + `</div>`;
     el.innerHTML = h;
@@ -1141,21 +1283,21 @@ function rvRun(prefix, cmd) {
   return new Promise((resolve) => {
     const id = ++rv.id;
     if (NATIVE) {
-      fetch("/api/run", { method: "POST", body: cmd + "\n" + prefix.join("\n") }).then((r) => r.json()).then(resolve)
+      fetch(apiRun(), { method: "POST", body: cmd + "\n" + prefix.join("\n") }).then((r) => r.json()).then(resolve)
         .catch(() => resolve({ ok: false, error: "Lost contact with the engine. Restart the app." }));
       return;
     }
     if (!rv.worker) {
       rv.worker = new Worker(URL.createObjectURL(new Blob([WORKER_SRC], { type: "text/javascript" })));
-      rv.worker.postMessage({ type: "init", bytes: wasmBytes.buffer.slice(0) });
+      rv.worker.postMessage(workerInit());
     }
     rv.worker.onmessage = (e) => { const m = e.data; if (m.type === "result" && m.id === id && m.final) resolve(m.r); };
     rv.worker.onerror = () => { rv.worker = null; resolve({ ok: false, error: "The engine stopped unexpectedly." }); };
-    rv.worker.postMessage({ type: "run", id, log: prefix, cmds: [cmd] });
+    rv.worker.postMessage({ type: "run", id, log: prefix, cmds: [cmd], eng: engSel() });
   });
 }
 
-async function startReplay(fullLog, fromFile) {
+async function startReplay(fullLog, fromFile, extra) {
   const eng = await makeEngine(wasmModule);
   const states = [null], peeks = [null], logOut = [];
   for (let i = 0; i < fullLog.length; i++) {
@@ -1189,7 +1331,8 @@ async function startReplay(fullLog, fromFile) {
   clearTimeout(botTimer);
   ++jobId;  // drop any live analysis still running
   if (S && S.arena) ui.arenaPaused = true;
-  RP = { log: log2, states, peeks, positions, idx, pos: positions[0], cache: {}, busy: null, all: false, fromFile, liveS: S, full: states[n] };
+  RP = { log: log2, states, peeks, positions, idx, pos: positions[0], cache: {}, busy: null, all: false, fromFile, liveS: S, full: states[n],
+    notes: (extra && extra.notes) || [], names: (extra && extra.names) || null };
   ui.error = ""; ui.info = ""; ui.choosingSeat = false; ui.pending = null; ui.picker = null;
   rpShow();
   return "";
@@ -1204,7 +1347,7 @@ function exitReplay() {
   render(); analyze();
 }
 
-const rpKey = (L) => ui.level + ":" + L;
+const rpKey = (L) => ui.bot + ":" + ui.ver + ":" + ui.level + ":" + L;
 const rpResult = (L) => RP.cache[rpKey(L)];
 const rpLive = (L) => { const st = RP.states[L]; return st && (st.phase === "play" || st.phase === "bidding"); };
 // The move made at position L (if any): seat, notation as recorded, and the key the engine's move list uses.
@@ -1215,17 +1358,20 @@ function rpNext(L) {
   if (!m) return null;
   return { seat: m.seat, n: m.n, key: m.k || (/^d/.test(m.n) ? "d" : m.n), pts: m.pts };
 }
-// Chips the played move gave up against the engine's choice, from the mover's side.
+// What the played move gave up against the engine's choice, from the mover's side: chips, or
+// with N+ points of game win chance. The grade lines for equity are twice the chip ones (a chip
+// at even pools is worth roughly two points of win chance).
 function rpGrade(L, which = "view") {
   const r = rpResult(L), nx = rpNext(L);
   if (!r || !r.ok || r.kind !== "moves" || !nx || !r[which] || !r[which].moves) return null;
   const ms = r[which].moves;
   const pm = ms.find((m) => m.n === nx.key);
   if (!pm) return null;
-  if (ms.length < 2) return { cls: "forced", label: "Forced", loss: 0, best: ms[0], played: pm };
+  const eq = isEq(r), unit = unitWord(r), k = eq ? 2 : 1;
+  if (ms.length < 2) return { cls: "forced", label: "Forced", loss: 0, best: ms[0], played: pm, eq, unit };
   const loss = (r.mover === 1 ? 1 : -1) * (ms[0].ev - pm.ev);
-  const [cls, label] = loss < 0.05 ? ["best", "Best move"] : loss < 0.3 ? ["good", "Good"] : loss < 0.8 ? ["inacc", "Inaccuracy"] : loss < 1.6 ? ["mistake", "Mistake"] : ["blunder", "Blunder"];
-  return { cls, label, loss: Math.max(0, loss), best: ms[0], played: pm };
+  const [cls, label] = loss < 0.05 * k ? ["best", "Best move"] : loss < 0.3 * k ? ["good", "Good"] : loss < 0.8 * k ? ["inacc", "Inaccuracy"] : loss < 1.6 * k ? ["mistake", "Mistake"] : ["blunder", "Blunder"];
+  return { cls, label, loss: Math.max(0, loss), best: ms[0], played: pm, eq, unit };
 }
 
 function rpPump() {
@@ -1250,6 +1396,7 @@ function rpPump() {
 function rpBar() {
   const r = rpResult(RP.pos);
   ui.barEval = null; ui.barLabel = "";
+  if (r && r.ok) ui.barUnit = r.unit || "chips";
   if (r && r.ok && r.kind === "moves") ui.barEval = (r.full || r.view).eval;
   else if (r && r.ok && r.kind === "bid") ui.barLabel = "bid";
 }
@@ -1322,6 +1469,7 @@ function rpActionsHTML() {
   else status = `${seatName(st.toMove)} (Seat ${st.toMove}) to ${st.phase === "bidding" ? "bid" : "move"}`;
   const live = P.filter(rpLive), done = live.filter((L) => rpResult(L)).length;
   return `<h2>Replay<small>Hand ${st.handNumber} · position ${i + 1} of ${P.length}</small></h2>
+    ${RP.notes.length ? `<div class="notice info">${esc(RP.notes.join(" "))}</div>` : ""}
     <p>${esc(status)}${nx ? ` · played <b class="mono">${esc(nx.n)}</b>${nx.pts ? ` <span class="pts">+${nx.pts}</span>` : ""}` : ""}</p>
     <div class="row rp-nav">
       <button class="btn" data-act="rp-first" ${i ? "" : "disabled"} aria-label="First position">⏮</button>
@@ -1364,15 +1512,15 @@ function rpEngineHTML() {
         <div class="evalhead">${evnum(F.seat1Leads, true)}<span class="hint">if Seat 1 leads</span></div>
         <div class="evalhead">${evnum(F.seat2Leads, true)}<span class="hint">if Seat 2 leads</span></div>
         ${handHTML(F.hand1, "If Seat 1 leads")}${handHTML(F.hand2, "If Seat 2 leads")}</div>` : ""}</div>
-      <p class="hint">Chips for the rest of this hand and game odds, both before the bid is paid. + favors Seat 1.</p>`;
+      <p class="hint">${isEq(r) ? "Game equity (points of game win chance, 0 is an even game)" : "Chips for the rest of this hand"} and game odds, both before the bid is paid. + favors Seat 1.</p>`;
     return h;
   }
   const V = r.view, F = r.full, g = rpGrade(L), gf = hasFull ? rpGrade(L, "full") : null;
   if (g) {
     h += `<div class="verdict v-${g.cls}"><b>${g.label}</b>${g.cls === "forced" ? `<span>${esc(mv)} had one legal move.</span>` :
       g.cls === "best" ? `<span>${esc(nx.n)} is the engine's pick from Seat ${mover}'s view.</span>` :
-      `<span>${esc(nx.n)} gives up <b class="num">${g.loss.toFixed(2)}</b> chips${g.best.game != null ? ` and <b class="num">${Math.max(0, 100 * (g.best.game - g.played.game)).toFixed(1)}</b> points of game win chance` : ""}. Engine's pick: <b class="mono">${esc(g.best.n)}</b>.</span>`}</div>`;
-    if (gf && gf.cls !== "forced") h += `<p class="hint">With every tile visible the best move was <b class="mono">${esc(gf.best.n)}</b>${gf.loss >= 0.05 ? `; ${esc(nx.n)} cost ${gf.loss.toFixed(2)} chips there` : ", the move played"}.</p>`;
+      `<span>${esc(nx.n)} gives up <b class="num">${g.loss.toFixed(2)}</b> ${g.eq ? "points of game win chance" : `chips${g.best.game != null ? ` and <b class="num">${Math.max(0, 100 * (g.best.game - g.played.game)).toFixed(1)}</b> points of game win chance` : ""}`}. Engine's pick: <b class="mono">${esc(g.best.n)}</b>.</span>`}</div>`;
+    if (gf && gf.cls !== "forced") h += `<p class="hint">With every tile visible the best move was <b class="mono">${esc(gf.best.n)}</b>${gf.loss >= 0.05 ? `; ${esc(nx.n)} cost ${gf.loss.toFixed(2)} ${gf.unit} there` : ", the move played"}.</p>`;
   } else if (!V.moves) {
     h += `<p>${esc(mv)} to move. Only Seat ${V.seat}'s view is known in this game, so this is that seat's read of the position.</p>`;
   }
@@ -1385,9 +1533,9 @@ function rpEngineHTML() {
       ${V.moves.map((m, i) => `<tr class="${i === 0 ? "best" : ""} ${nx && m.n === nx.key ? "played" : ""}"><td class="n">${esc(m.n)}${nx && m.n === nx.key ? ' <span class="tag">played</span>' : ""}</td>
         <td class="v num">${fmt(m.ev)}</td>${F ? `<td class="v num">${full[m.n] ? fmt(full[m.n].ev) : "–"}</td>` : ""}<td class="v num">${pct(m.out)}</td><td class="v num">${pct(m.win)}</td><td class="v num g">${m.game != null ? pct(m.game) : "–"}</td></tr>`).join("")}
       </tbody></table>
-      <p class="hint">Chips for the rest of the hand, + favors Seat 1. View: what Seat ${mover} could see. Full: every tile visible. Out, Hand, Game: Seat ${mover}'s chances to go out, win the hand and win the game, from its view.</p>`;
+      <p class="hint">${isEq(r) ? "Game equity (points of game win chance)" : "Chips for the rest of the hand"}, + favors Seat 1. View: what Seat ${mover} could see. Full: every tile visible. Out, Hand, Game: Seat ${mover}'s chances to go out, win the hand and win the game, from its view.</p>`;
   }
-  h += `<span class="stats">${r.dets} deals per view · ${LEVELS[ui.level].label}${r.ms ? ` · ${r.ms} ms` : ""}</span>`;
+  h += `<span class="stats">${esc(engineLabel())} · ${r.dets} deals per view · ${LEVELS[ui.level].label}${r.ms ? ` · ${r.ms} ms` : ""}</span>`;
   return h;
 }
 
@@ -1404,7 +1552,12 @@ function recordToLog(text) {
   if (/^\s*\[Format\s/m.test(text) || /^#\s*(Game \d+,\s*)?Hand \d+/m.test(text)) {
     const r = engine.cmd("import\n" + String(text));
     if (!r.ok) return { error: r.error };
-    return { log: r.log, exact: r.exact, warnings: r.warnings };
+    // Player names from the tags: P1 / P2 (Both Sides), or You / Opp from the recording seat.
+    const tag = (k) => { const m = String(text).match(new RegExp('^\\s*\\[' + k + '\\s+"([^"]*)"\\]', "m")); return m ? m[1].replace(/[<>&"\u0000-\u001f]/g, "").trim().slice(0, 28) : ""; };
+    const view = tag("View") === "2" ? 2 : 1, names = {};
+    if (tag("P1") || tag("P2")) { names[1] = tag("P1"); names[2] = tag("P2"); }
+    else if (tag("You") || tag("Opp")) { names[view] = tag("You"); names[3 - view] = tag("Opp"); }
+    return { log: r.log, exact: r.exact, warnings: r.warnings, names: names[1] && names[2] && !r.exact ? names : null };
   }
   const tags = {}, hands = [];
   let cur = null;
@@ -1471,7 +1624,7 @@ document.addEventListener("click", (e) => {
   const el = e.target.closest("[data-act]");
   if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") return;
   const a = el.dataset.act;
-  if (RP && !/^rp-/.test(a) && !["level", "evalbar", "record", "copy-record", "download-record"].includes(a)) return;
+  if (RP && !/^rp-/.test(a) && !["level", "bot", "ver", "evalbar", "record", "copy-record", "download-record"].includes(a)) return;
   switch (a) {
     case "replay": {
       const live = S;
@@ -1481,10 +1634,8 @@ document.addEventListener("click", (e) => {
     case "load-game": {
       const res = recordToLog(($("load-text") || {}).value || "");
       if (res.error) { ui.error = res.error; renderActions(); break; }
-      startReplay(res.log, true).then((err) => {
+      startReplay(res.log, true, { notes: res.warnings, names: res.names }).then((err) => {
         if (err) { ui.error = err; renderActions(); }
-        else if (res.warnings && res.warnings.length) { ui.info = res.warnings.join(" "); renderActions(); }
-        else if (!res.exact) { ui.info = ""; }
       });
       break;
     }
@@ -1546,6 +1697,8 @@ document.addEventListener("click", (e) => {
     case "undo": send("undo"); break;
     case "reveal": send(`reveal ${[...ui.sel].join(" ")}`).then((ok) => { if (ok) { ui.sel.clear(); render(); } }); break;
     case "skip-reveal": ui.revealSkipped = true; ui.sel.clear(); render(); break;
+    case "bot": pickEngine(el.dataset.bot, ui.ver); break;
+    case "ver": pickEngine(ui.bot, el.dataset.ver); break;
     case "level": ui.level = el.dataset.level; save(); if (RP) { rpBar(); render(); rpPump(); } else analyze(); break;
     case "record": ui.showRecord = !ui.showRecord; renderHistory(); break;
     case "copy-record": {
@@ -1578,12 +1731,41 @@ document.addEventListener("submit", (e) => {
 });
 
 // ------------------------------------------------------------ boot
-(async function boot() {
-  wasmBytes = Uint8Array.from(atob(WASM_B64), (c) => c.charCodeAt(0));
+// As a published page, a new version reloads it for whoever has it open: the host hands back
+// the state registered with snapshot, so the game in progress carries over. Elsewhere (a file,
+// the desktop app) there is no host and the page starts from what it saved itself.
+let booted = false;
+async function boot(handed) {
+  if (booted) return;
+  booted = true;
+  wasmBytes = await unpack(SB_DATA.wasm.ref);
   wasmModule = await WebAssembly.compile(wasmBytes);
   engine = await makeEngine(wasmModule);
+  const saved = handed && Array.isArray(handed.log) ? handed : load();
+  // Which Flightline: the app says what it has compiled in; the browser page carries its own.
+  if (NATIVE) {
+    try {
+      const info = await (await fetch("/api/info")).json();
+      VERSIONS = info.versions; TRAINED = !!info.trained; MODELS_NOTE = info.modelsFrom || "";
+      ui.ver = info.default;
+    } catch (e) { VERSIONS = []; }
+  } else {
+    const names = Object.keys(SB_DATA.models || {});
+    if (names.length) {
+      modelFiles = {};
+      for (const f of names) modelFiles[f] = await unpack(SB_DATA.models[f]);
+      TRAINED = true;
+    }
+    VERSIONS = VERSIONS.filter((v) => SB_DATA.wasm[v.v]);
+    // A page built with only its own engine (wasm/build_wasm.sh): that engine does the searching.
+    if (!VERSIONS.length) { VERSIONS = [{ v: "ref", tag: "", what: "the engine built into this page" }]; verBytes.ref = wasmBytes; }
+  }
+  ui.bot = TRAINED ? "nplus" : "nminus";  // the strongest by default
+  if (saved && saved.ver && VERSIONS.some((v) => v.v === saved.ver)) ui.ver = saved.ver;
+  if (saved && saved.bot && BOTS.some((b) => b[0] === saved.bot) && (TRAINED || saved.bot === "nminus")) ui.bot = saved.bot;
+  if (!VERSIONS.some((v) => v.v === ui.ver) && VERSIONS.length) ui.ver = VERSIONS[VERSIONS.length - 1].v;
+  if (!NATIVE && !verBytes[ui.ver] && SB_DATA.wasm[ui.ver]) verBytes[ui.ver] = await unpack(SB_DATA.wasm[ui.ver]);
   startWorker();
-  const saved = load();
   if (saved && saved.level && LEVELS[saved.level]) ui.level = saved.level;
   if (saved && saved.hints) ui.hints = true;
   if (saved && saved.arenaCfg) {
@@ -1597,6 +1779,12 @@ document.addEventListener("submit", (e) => {
   for (const c of log) { const r = engine.cmd(c); if (r.ok) S = r; }
   if (S.started && S.phase === "handover" && S.handNumber === 0) ui.dealing = true;
   if (NATIVE) setInterval(() => { fetch("/api/ping").catch(() => {}); }, 4000);
+  try { if (HOT && HOT.snapshot) HOT.snapshot(savedState); } catch (e) {}
   render(); analyze();
-})();
+}
+const HOT = (() => { try { return (window.claude && window.claude.hot) || null; } catch (e) { return null; } })();
+if (HOT && HOT.ready) {
+  try { HOT.ready((d) => boot(d || {})); } catch (e) { boot({}); }
+  setTimeout(() => boot({}), 3000);  // never wait on the host for long
+} else boot((HOT && HOT.data) || {});
 </script>

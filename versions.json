@@ -1,0 +1,11 @@
+{
+  "comment": "The Flightline versions the app and the browser page can play (VERSIONS.md says what each one is). desktop/build_app.py builds every version listed here from its git tag. To add one: tag it, add a row, rebuild.",
+  "default": "5",
+  "versions": [
+    {"v": "1", "tag": "v1", "what": "the first engine with the trained networks and the match equity table (table6)"},
+    {"v": "2", "tag": "v2", "what": "version 1 plus the post correction that takes both pools"},
+    {"v": "3", "tag": "v3", "what": "version 2 plus the speedups, solve first, and draws treated as random"},
+    {"v": "4", "tag": "v4", "what": "version 3 with table9 in place of table6"},
+    {"v": "5", "tag": "v5", "what": "version 4 plus the rule that a play which wins the game on the board is always taken"}
+  ]
+}

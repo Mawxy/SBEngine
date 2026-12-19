@@ -2,7 +2,7 @@
 # Build the Windows programs (x64) with Zig as the C++ cross-compiler:
 #   pip install ziglang==0.13.0
 #   desktop/build_windows.sh
-#   -> desktop/SpectacularBid.exe  (the app; needs gui/spectacular-bid.html built first)
+#   -> desktop/SpectacularBid.exe  (the app, every version in versions.json: desktop/build_app.py)
 #   -> desktop/sbtrain.exe         (unattended training)
 #   -> desktop/sbsweep.exe         (settings tested by games won, with the equity table check)
 #   -> desktop/sbcheck.exe         (equity table rollouts, chip vs equity disagreements)
@@ -18,10 +18,8 @@ OUT="${OUT:-desktop}"
 PY="${PYTHON:-python3}"
 mkdir -p "$OUT"
 ENGINE="src/layout.cpp src/game.cpp src/view.cpp src/search.cpp src/session.cpp src/sbg.cpp src/nnue.cpp src/nnue_weights.cpp src/models.cpp src/met.cpp src/met_table.cpp"
-$PY desktop/embed.py gui/spectacular-bid.html tools/gui_html.h
-$PY -m ziglang c++ -target x86_64-windows-gnu -std=c++20 -O2 -DSB_THREADS -DNDEBUG -Isrc \
-  $ENGINE src/mlp.cpp tools/desktop.cpp \
-  -o "$OUT/SpectacularBid.exe" -lws2_32 -lshell32 -Wl,--subsystem,windows
+# The app holds every tagged version, so it is built from the tags, not from this working tree.
+PYTHON="$PY" $PY desktop/build_app.py --out "$OUT"
 $PY -m ziglang c++ -target x86_64-windows-gnu -std=c++20 -O2 -DSB_TRAIN_THREADS -DNDEBUG -Isrc \
   $ENGINE src/mlp.cpp tools/sbtrain.cpp \
   -o "$OUT/sbtrain.exe"
