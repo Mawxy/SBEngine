@@ -981,9 +981,10 @@ function renderActions() {
         <div class="row"><button class="btn primary" data-act="arena">Watch a game</button></div>
         <div class="row"><span class="hint">Series games</span>${[10, 50, 200].map((n) => `<button class="btn small ${ui.seriesGames === n ? "on" : ""}" data-act="series-games" data-n="${n}">${n}</button>`).join("")}
           ${ui.series && ui.series.running ? '<button class="btn" data-act="series-stop">Stop series</button>' : '<button class="btn primary" data-act="series-run">Run series</button>'}</div></div>
-      <div class="choice"><h3>Replay a saved game</h3><p>Paste a game record (.sbg) or open one. Games the app dealt replay exactly, with both hands; table games replay from your seat.</p>
-        <textarea class="loadbox" id="load-text" spellcheck="false" aria-label="Game record to replay" placeholder="[Event &quot;Spectacular Bid&quot;] ..."></textarea>
-        <div class="row"><button class="btn primary" data-act="load-game">Replay</button><label class="btn small">Open .sbg file<input type="file" id="load-file" accept=".sbg,.txt" hidden></label></div></div>
+      <div class="choice"><h3>Replay a saved game</h3><p>Open a game record (.sbg), drop one anywhere on this window, or paste one and press Replay. Games the app dealt replay exactly, with both hands; table games replay from your seat.</p>
+        <div class="row"><label class="btn primary">Open .sbg file<input type="file" id="load-file" accept=".sbg,.txt" hidden></label></div>
+        <textarea class="loadbox" id="load-text" spellcheck="false" aria-label="Game record to replay" placeholder="[Event &quot;Spectacular Bid&quot;] ...">${esc(ui.loadText || "")}</textarea>
+        <div class="row"><button class="btn" data-act="load-game">Replay pasted record</button></div></div>
       ${S && S.started ? '<div class="row"><button class="btn" data-act="cancel-seat">Cancel</button></div>' : ""}`;
     el.innerHTML = h; return;
   }
@@ -1631,14 +1632,7 @@ document.addEventListener("click", (e) => {
       startReplay(log.slice(), false).then((err) => { if (err) { S = live; ui.error = err; render(); } });
       break;
     }
-    case "load-game": {
-      const res = recordToLog(($("load-text") || {}).value || "");
-      if (res.error) { ui.error = res.error; renderActions(); break; }
-      startReplay(res.log, true, { notes: res.warnings, names: res.names }).then((err) => {
-        if (err) { ui.error = err; renderActions(); }
-      });
-      break;
-    }
+    case "load-game": loadRecord(($("load-text") || {}).value || ""); break;
     case "rp-exit": exitReplay(); break;
     case "rp-step": rpStep(+el.dataset.d); break;
     case "rp-first": RP.pos = RP.positions[0]; rpShow(); break;
@@ -1717,9 +1711,33 @@ document.addEventListener("keydown", (e) => {
   }
   if ((e.key === "Enter" || e.key === " ") && e.target.matches("g.slot.live")) { e.preventDefault(); e.target.dispatchEvent(new MouseEvent("click", { bubbles: true })); }
 });
+// Start the replay of a record: from the Replay button, a file opened, or a file dropped on the
+// window. The text is kept so a redraw of the panel (an analysis finishing) does not empty the box.
+function loadRecord(text) {
+  ui.loadText = String(text || "");
+  ui.error = "";
+  if (!ui.loadText.trim()) { ui.error = "There is no game record to replay: open a .sbg file or paste one."; renderActions(); return; }
+  const res = recordToLog(ui.loadText);
+  if (res.error) { ui.error = res.error; renderActions(); return; }
+  startReplay(res.log, true, { notes: res.warnings, names: res.names }).then((err) => {
+    if (err) { ui.error = err; renderActions(); } else ui.loadText = "";
+  });
+}
+const loadRecordFile = (f) => f.text().then(loadRecord).catch(() => { ui.error = "That file could not be read."; renderActions(); });
+// Opening a file loads it straight away.
 document.addEventListener("change", (e) => {
   if (e.target.id !== "load-file" || !e.target.files.length) return;
-  e.target.files[0].text().then((t) => { const box = $("load-text"); if (box) box.value = t; });
+  loadRecordFile(e.target.files[0]);
+});
+document.addEventListener("input", (e) => { if (e.target.id === "load-text") ui.loadText = e.target.value; });
+// A record dropped anywhere on the window loads too.
+document.addEventListener("dragover", (e) => { if (e.dataTransfer && [...e.dataTransfer.types].includes("Files")) e.preventDefault(); });
+document.addEventListener("drop", (e) => {
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  e.preventDefault();
+  if (/\.(sbg|txt)$/i.test(f.name)) loadRecordFile(f);
+  else { ui.error = "Drop a .sbg game record."; renderActions(); }
 });
 document.addEventListener("submit", (e) => {
   if (!e.target.matches('[data-form="notation"]')) return;
