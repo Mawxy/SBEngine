@@ -98,13 +98,15 @@ More exact deals did not win more games: the engine was already at what sampling
 |---|---|---|
 | Analyze a game at the table (your seat, you enter moves) | yes | yes |
 | Play against the engine (it deals, hides its tiles; hints optional) | yes | yes |
-| Bot vs bot: SB Engine vs HaviEngine, watch or run a series | yes | yes |
+| Bot vs bot: Flightline vs HaviEngine, watch or run a series | yes | yes |
 | Chess-style eval bar (toggle; sees both hands in bot games) | yes | yes |
 | Replay a game move by move with the engine's grade of each decision | yes | yes |
-| Engine | WebAssembly in the page, untrained | native, all cores, trained models |
+| Choose the bot (N-, N, N+) and the version (1 to 5) | yes | yes |
+| Engine | WebAssembly in the page, one thread | native, all cores |
 
 - **Browser:** open `gui/spectacular-bid.html` (works offline).
-- **Windows:** run `SpectacularBid.exe`. It opens the GUI in an Edge app window and sends every search to the native engine. It closes about 20 seconds after you close the window. Nothing to install. At startup it loads trained models from `training2\promoted` next to the exe if that folder has models, otherwise from `training\promoted`.
+- **Windows:** run `SpectacularBid.exe`. It opens the GUI in an Edge app window and sends every search to the native engine. It closes about 20 seconds after you close the window. Nothing to install. The round 2 networks are built into the exe; if `training2\promoted` (or else `training\promoted`) next to the exe has models, those are used instead, and the picker's note says which.
+- **Which Flightline:** the engine panel has two rows of buttons, the bot (N-, N, N+) and the version. Every search (analysis, hints, the engine's own moves, replay grades, bot vs bot) is done by that bot at that version. Both the page and the app hold every version listed in `versions.json`, each built from its git tag; the choice is remembered. It starts on N+ at the newest version. With N+ the numbers are game equity (points of game win chance, 0 an even game, 50 a certain win) instead of chips, and the replay's grade lines are doubled (inaccuracy from 0.6 points, mistake from 1.6, blunder from 3.2).
 - **Replay:** press **Replay** in the game log (or **Replay this game** at game over), or paste a saved `.sbg` on the New game screen. Step with the buttons or arrow keys. At each decision the engine shows the mover's view (what that seat could see) and, for games the app dealt, the full view with both hands known: chips, hand odds, its move list, and what the played move cost. **Analyze whole game** fills in every position and the evaluation graph, and marks inaccuracies, mistakes and blunders in the log.
 - **Bot vs bot series:** on the New game screen, pick a game count and press Run series.
 - **Batch bot vs bot, native engine (Node 18+):** build `sbcli`, then
@@ -127,10 +129,11 @@ ctest --test-dir build -C Release
 The CMake build searches on one thread. For multithreaded search, compile with `-DSB_THREADS`, as the Windows app build does. Direct compile without CMake also works:
 `g++ -std=c++20 -O2 -pthread -Isrc src/*.cpp tools/sbcli.cpp -o sbcli`
 
-**Browser page:** `wasm/build_wasm.sh` (needs clang and the WASI sysroot 24; see the script header). It builds `wasm/sbengine.wasm` and then the page. After changing only the GUI template or an arena file, rebuild just the page:
-`python gui/build.py wasm/sbengine.wasm arena gui/spectacular-bid.html --standalone`
+**Browser page and Windows app:** `python3 desktop/build_app.py` (needs clang and the WASI sysroot 24 with `WASI_SYSROOT` and `WASI_RESOURCE` set, see `wasm/build_wasm.sh`, and `pip install ziglang==0.13.0`). It builds every version in `versions.json` from its git tag, as WebAssembly for the page and natively for the app, and writes `gui/spectacular-bid.html`, `wasm/sbengine.wasm` (the working tree's engine, which the page uses to keep the game and read records) and `desktop/SpectacularBid.exe`. `--page-only` stops after the page, `--out <folder>` puts the exe elsewhere, `--target linux` builds the app for Linux. Compiled versions are kept in `build/`, so a rebuild after a GUI change takes about a minute.
 
-**Windows app and trainer:** `desktop/build_windows.sh` (needs `pip install ziglang==0.13.0`). It embeds the built page into `tools/gui_html.h` and writes `desktop/SpectacularBid.exe`, `desktop/sbtrain.exe` and the tools (`OUT=<folder>` writes them elsewhere, `PYTHON=python` picks the interpreter). Build the page first. The exes and `tools/gui_html.h` are build output and are not in the repo.
+How the app holds several versions: each tag's `src/` is compiled with `-Dsb=sb_<tag>`, which renames the engine's namespace, together with `tools/engine_entry.cpp`; the generated `tools/versions_gen.h` lists them for `tools/desktop.cpp`. `tests/app_versions_test.py` checks that every version and bot in the app answers exactly as a program built from that tag alone.
+
+**Trainer and tools:** `desktop/build_windows.sh` (needs `pip install ziglang==0.13.0`) writes `desktop/sbtrain.exe` and the tools from the working tree (`OUT=<folder>` writes them elsewhere, `PYTHON=python` picks the interpreter), then runs `build_app.py` for the app. The exes and the generated headers in `tools/` are build output and are not in the repo.
 
 **HaviEngine bundles** are built with esbuild from the HaviEngine repo's `src`, as an IIFE with global name `HaviEngine`. The current bundle exports `createSearch`, `buildDeterminizedStateV2`, `evaluateSPRT`, `DEFAULT_WEIGHTS`, `setMatchEquity`, `buildBaseline` and `deriveSecond`:
 
@@ -152,7 +155,7 @@ npx esbuild entry.js --bundle --format=iife --global-name=HaviEngine --alias:@=<
 | `src/mlp.*`, `src/models.*` | Small sparse network and trainer; bidding and info-set features; model loading |
 | `tests/test_rules.cpp` | Rule scenarios, inference checks, search vs brute-force minimax, solver vs deepening search, fast paths vs plain ones, random self-play invariants |
 | `tools/sbcli.cpp` | Command-line front end |
-| `tools/desktop.cpp` | Windows app (local server + Edge app window) |
+| `tools/desktop.cpp`, `tools/engine_entry.cpp` | Windows app (local server + Edge app window), and the entry file compiled once per Flightline version |
 | `tools/sbtrain.cpp` | Unattended training: self-play data, training, head-to-head gates, resumable |
 | `tools/selfplay.cpp` | Engine vs greedy baseline on mirrored deals; NNUE A/B |
 | `tools/gendata.cpp`, `tools/train_nnue.cpp` | First NNUE experiment's data and training tools |
@@ -162,7 +165,7 @@ npx esbuild entry.js --bundle --format=iife --global-name=HaviEngine --alias:@=<
 | `wasm/` | WebAssembly entry points and build script |
 | `gui/` | Browser GUI template; `build.py` embeds the engine and HaviEngine into one page |
 | `arena/` | HaviEngine bundles and adapters, batch runners |
-| `desktop/` | Windows build script, training launchers, `TRAINING.md` |
+| `desktop/` | Build scripts (`build_app.py` for the page and the app, `build_windows.sh` for the tools), training launchers, `TRAINING.md` |
 | `docs/` | Notation guide, `.sbg` record format (`SBG_FORMAT.md`) |
 
 ## Training
@@ -203,6 +206,6 @@ The `arena/havi-bundle*.js` files are the Havilands' code. Keep this repo privat
 - [x] Hand outcome probabilities (go out, win the hand)
 - [x] Match equity table and game win probability on every move and position
 - [ ] Play and bid to maximize game win probability (then test in full games scored by wins)
-- [ ] Trained models in the browser version
+- [x] Trained models in the browser version (round 2, with the bot and version choice)
 - [x] Engine reads and writes `.sbg` records (docs/SBG_FORMAT.md)
 - [ ] Engine reads position strings

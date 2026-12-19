@@ -1,5 +1,7 @@
 #!/bin/bash
-# Build the engine as WebAssembly with clang + the WASI sysroot (no Emscripten needed).
+# Build the working tree's engine as WebAssembly with clang + the WASI sysroot (no Emscripten
+# needed), and a page with that one engine. The full page, with every Flightline version and
+# the trained networks, comes from desktop/build_app.py, which needs the same two variables.
 #   WASI_SYSROOT   path to wasi-sysroot (github.com/WebAssembly/wasi-sdk releases, wasi-sysroot-24.0)
 #   WASI_RESOURCE  clang resource dir containing lib/wasip1/libclang_rt.builtins-wasm32.a
 #                  (from libclang_rt.builtins-wasm32-wasi-24.0) and include -> clang's builtin headers

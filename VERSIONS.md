@@ -43,10 +43,18 @@ games won, before it builds a table or goes to the arena.
 - **The table.** Tables up to table9 were built from hands played by versions before 3. The 1-1 cell was
   measured directly with version 2 on 2026-12-12: 91.31% over 2,000,000 games against table9's 91.25.
 
+## Choosing a version in the app and the browser page
+
+The engine panel has a version row next to the bot row (N-, N, N+). Every version in `versions.json` is built
+from its tag into both the page and `SpectacularBid.exe` (`desktop/build_app.py`), with the round 2 networks.
+Version 2 answers as "v1.0" if asked for its `id` (its tag predates the version number); the picker's label is right.
+
 ## Making a version
 
 1. Change `kEngineVersion` in `src/session.h` and add a row here.
 2. Tag the commit (`v4`, ...).
 3. Build into a folder of its own: `OUT=desktop/versions/v4 desktop/build_windows.sh`.
+3a. Add the version to `versions.json` (and make it the default if it should be), then `python3 desktop/build_app.py`
+   so the page and the app offer it.
 4. Play it against the version before it: set the two versions at the top of `desktop\Run-Version-Duel.bat`
    (it runs `arena/version_duel.mjs`). Write the result under "What is known about each step".
