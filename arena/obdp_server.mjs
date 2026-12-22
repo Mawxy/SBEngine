@@ -19,7 +19,7 @@
 //     does not accept JSON gets the moveText alone ("[4-5] →", "bid 015", "accept 015", "draw").
 //   - OBDP v1.2 JSON (hand + openEnds): answered with the sbcli "position" command.
 //
-//   node arena/obdp_server.mjs --sbcli PATH [--models DIR] [--port 8080] [--dets 32] [--nodes 20000]
+//   node arena/obdp_server.mjs --sbcli PATH [--models DIR] [--port 8080] [--dets 32] [--nodes 20000] [--engines 1]
 //                              [--bot N] [--bots N-,N,N+] [--log obdp-log.jsonl]
 //
 // --bot:  the bot on the bare paths (/api/move). Default N, or the first bot that is up.
@@ -35,11 +35,17 @@ import fs from "fs";
 import http from "http";
 import readline from "readline";
 import { spawn } from "child_process";
+import { AsyncLocalStorage } from "async_hooks";
 
 const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, "")] = process.argv[i + 1];
 if (!args.sbcli) { console.error("--sbcli PATH is required"); process.exit(1); }
 const port = +(args.port ?? 8080), dets = +(args.dets ?? 32), nodes = +(args.nodes ?? 20000);
+// --engines N: that many sbcli programs per bot. A request is a whole transcript replayed from the
+// start, so any of them can answer it; with more than one, games played at the same time (the
+// arena runs two) do not wait on each other. Each request goes to the program with the fewest waiting.
+const perBot = Math.max(1, Math.min(8, +(args.engines ?? 1) || 1));
+const current = new AsyncLocalStorage();  // the program the request in hand was given to
 const logFile = args.log ?? "obdp-log.jsonl";
 const VARIANT = "dominoes_spectacular_bid";
 
@@ -54,24 +60,50 @@ const SEGMENT = { nminus: "N-", "n-minus": "N-", "n-": "N-", n: "N", nplus: "N+"
 const VARIANT_OF = { "nplus-noraise": { noRaise: true }, "n-noraise": { noRaise: true }, "nminus-noraise": { noRaise: true } };
 function startEngine(key) {
   const E = { key, prefix: "/" + SLUG[key], bot: { name: `Flightline ${key}`, version: "1.0" }, modelsLine: "?", up: false, error: "starting", latencies: [] };
-  const proc = spawn(args.sbcli, [...(args.models ? [args.models] : []), "--bot", key], { stdio: ["pipe", "pipe", "pipe"] });
-  let errBuf = "", dead = false;
-  const waiting = [];
-  const stop = (why) => { dead = true; E.up = false; E.error = why; for (const w of waiting.splice(0)) w({ ok: false, error: "engine not running: " + why }); };
-  proc.stderr.on("data", (d) => { errBuf += d; const m = /Engine models: (.*)\r?\n/.exec(errBuf); if (m) E.modelsLine = m[1]; });
-  proc.stdin.on("error", () => {});
-  proc.on("error", (e) => stop(String(e && e.message || e)));
-  proc.on("exit", (c) => stop(errBuf.trim().split(/\r?\n/).pop() || `engine exited (${c})`));
-  readline.createInterface({ input: proc.stdout }).on("line", (l) => { const w = waiting.shift(); if (w) w(JSON.parse(l)); });
-  E.send = (s) => new Promise((res) => { if (dead) return res({ ok: false, error: "engine not running: " + E.error }); waiting.push(res); proc.stdin.write(s + "\n"); });
-  // One request at a time: a .sbg request is several engine commands that must not interleave.
-  let lock = Promise.resolve();
-  E.exclusive = (fn) => { const r = lock.then(fn, fn); lock = r.catch(() => {}); return r; };
+  const startOne = () => {
+    const W = { up: false, error: "starting", pending: 0, lock: Promise.resolve() };
+    const proc = spawn(args.sbcli, [...(args.models ? [args.models] : []), "--bot", key], { stdio: ["pipe", "pipe", "pipe"] });
+    let errBuf = "", dead = false;
+    const waiting = [];
+    const stop = (why) => {
+      dead = true; W.up = false; W.error = why;
+      for (const w of waiting.splice(0)) w({ ok: false, error: "engine not running: " + why });
+      E.up = workers.some((x) => x.up);
+      if (!E.up) E.error = why;
+    };
+    proc.stderr.on("data", (d) => { errBuf += d; const m = /Engine models: (.*)\r?\n/.exec(errBuf); if (m) E.modelsLine = m[1]; });
+    proc.stdin.on("error", () => {});
+    proc.on("error", (e) => stop(String(e && e.message || e)));
+    proc.on("exit", (c) => stop(errBuf.trim().split(/\r?\n/).pop() || `engine exited (${c})`));
+    readline.createInterface({ input: proc.stdout }).on("line", (l) => { const w = waiting.shift(); if (w) w(JSON.parse(l)); });
+    W.send = (s) => new Promise((res) => { if (dead) return res({ ok: false, error: "engine not running: " + W.error }); waiting.push(res); proc.stdin.write(s + "\n"); });
+    return W;
+  };
+  const workers = [];
+  for (let i = 0; i < perBot; i++) workers.push(startOne());
+  // One request at a time per program: a .sbg request is several engine commands that must not interleave.
+  const run = (W, fn) => {
+    W.pending++;
+    const go = () => current.run(W, fn);
+    const r = W.lock.then(go, go);
+    W.lock = r.catch(() => {});
+    const done = () => { W.pending--; };
+    r.then(done, done);
+    return r;
+  };
+  E.exclusive = (fn) => {
+    const live = workers.filter((w) => w.up);
+    const pool = live.length ? live : workers;
+    return run(pool.reduce((a, b) => (b.pending < a.pending ? b : a)), fn);
+  };
+  // Inside a request: the program that request was given to.
+  E.send = (s) => (current.getStore() || workers.find((w) => w.up) || workers[0]).send(s);
   E.engine = (s) => E.exclusive(() => E.send(s));
-  E.ready = E.engine("id").then((id) => {
-    if (id.ok) { E.bot = { name: id.name, version: id.version }; E.up = true; E.error = ""; }
-    else if (!dead) { E.error = "this sbcli does not know the id command (older build)"; }
-  });
+  E.ready = Promise.all(workers.map((W) => run(W, () => W.send("id")).then((id) => {
+    if (id.ok) { E.bot = { name: id.name, version: id.version }; W.up = true; W.error = ""; E.up = true; E.error = ""; }
+    else if (W.error === "starting") { W.error = "this sbcli does not know the id command (older build)"; if (!E.up) E.error = W.error; }
+  })));
+  E.count = () => workers.filter((w) => w.up).length;
   return E;
 }
 const engines = {};
@@ -502,8 +534,12 @@ const server = http.createServer((req, res) => {
 await Promise.all(Object.values(engines).map((E) => E.ready));
 await new Promise((r) => setTimeout(r, 300));  // let the engines report their models
 server.listen(port, "127.0.0.1", () => {
-  console.log(`Flightline BotArena endpoint on http://127.0.0.1:${port} (${dets} x ${nodes}). Log: ${logFile}`);
+  console.log(`Flightline BotArena endpoint on http://127.0.0.1:${port} (${dets} x ${nodes}, ${perBot} engine program${perBot > 1 ? "s" : ""} per bot). Log: ${logFile}`);
   for (const b of botList())
     console.log(b.up ? `  ${b.name} v${b.version}${b.default ? " (also the bare /api paths)" : ""}: ${b.health}, ${b.move}   [${b.models}]` : `  ${b.name}: NOT RUNNING, ${b.error}`);
   if (!Object.values(engines).some((E) => E.up)) console.log("No bot is up. Is this the new sbcli.exe (it must know --bot)?");
+  // Version 6 reads the opponent's plays, and for that it needs read.bin in the models folder.
+  for (const E of Object.values(engines))
+    if (E.up && E.key !== "N-" && +String(E.bot.version).split(".")[0] >= 6 && !/choice model/.test(E.modelsLine))
+      console.log(`WARNING: ${E.bot.name} has no choice model (read.bin is not in the models folder), so it plays as version 5.`);
 });
