@@ -664,6 +664,7 @@ static void test_post_by_score() {
         p.nodes_per_det = 2000;
         p.equity = true;
         p.reuse_bid_search = false;
+        p.post_by_score = true;
         const BidEval e = analyze_bid(v, p);
         double a, b;
         if (c.mine == 7) {  // halfway between 6 and 8, and their 9 halfway between 8 and 10
@@ -686,7 +687,7 @@ static void test_post_by_score() {
         moved += std::fabs(k.lead_value - e.lead_value) > 1e-6;
     }
     CHECK(moved >= 4);
-    CHECK(SearchParams().post_by_score);
+    CHECK(!SearchParams().post_by_score);  // off since version 6
 }
 
 // View::reveal_opp (the ceiling test for reading the opponent's hand): every sampled deal gives the
@@ -809,8 +810,9 @@ static void test_reading_the_opponent() {
         }
     }
     CHECK(plays > 2000 && kept > 2000 && cleared > 200);
-    // In the search: off by default; on, the deals searched are drawn by weight and the play is still one of mine.
-    CHECK(SearchParams().read_plays == 0);
+    // In the search: on by default since version 6 (it still needs the choice model); the deals searched are
+    // drawn by weight and the play is still one of mine.
+    CHECK(SearchParams().read_plays == 1.0);
     {
         Game g;
         View v[2] = {View(0), View(1)};

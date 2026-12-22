@@ -39,14 +39,18 @@ namespace sb {
 //                                                            (SearchParams::plan_depth; default 0, off)
 //   SB_PLAN_GROUP=<deals>, SB_PLAN_NODES=<nodes>, SB_PLAN_MARGIN=<points or "all">
 //                                                            its other settings (SearchParams)
-//   SB_POST=knots                                           bids value the post with the correction used
-//                                                            up to version 5 (SearchParams::post_by_score off)
+//   SB_POST=table                                           bids value the post from the table by the score
+//                                                            (SearchParams::post_by_score). Off since version 6:
+//                                                            the table is the more accurate estimate but was not
+//                                                            shown to win. SB_POST=knots is the default by name.
 //   SB_READ=<strength>, SB_READ_POOL=<times>               read the opponent's tiles from their plays
-//                                                            (SearchParams::read_plays; default 0, off)
+//                                                            (SearchParams::read_plays; default 1 since version 6,
+//                                                            0 turns it off). It needs read.bin in the models folder:
+//                                                            without the choice model the engine plays as version 5.
 struct SearchDefaults {
-    double read_plays = 0.0;
+    double read_plays = 1.0;
     int read_pool = 4;
-    bool post_by_score = true;
+    bool post_by_score = false;
     double solve_first_factor = 4.0;
     int solve_first_tiles = 27;
     bool play_chance_draws = true;

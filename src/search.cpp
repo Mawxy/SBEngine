@@ -74,7 +74,7 @@ SearchDefaults& search_defaults() {
             if (const int t = std::atoi(s); t > 0) x.solve_first_tiles = std::min(t, kNumTiles);
         if (const char* s = std::getenv("SB_READ")) x.read_plays = std::max(0.0, std::atof(s));
         if (const char* s = std::getenv("SB_READ_POOL")) x.read_pool = std::max(1, std::atoi(s));
-        if (const char* s = std::getenv("SB_POST")) x.post_by_score = std::string(s) != "knots";
+        if (const char* s = std::getenv("SB_POST")) x.post_by_score = std::string(s) == "table";
         if (const char* s = std::getenv("SB_PLAN")) x.plan_depth = std::max(0, std::atoi(s));
         if (const char* s = std::getenv("SB_PLAN_GROUP")) x.plan_group = std::max(1, std::atoi(s));
         if (const char* s = std::getenv("SB_PLAN_NODES")) x.plan_nodes = std::max(0ll, std::atoll(s));

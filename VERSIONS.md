@@ -14,6 +14,7 @@ games won, before it builds a table or goes to the arena.
 | 3 | `v3` | Version 2 with: same-answer speedups, solve first, play decisions that treat boneyard draws as random, and the BotArena move API v1.2 (server replies, GWC% and comment columns in the record reader). | table6, compiled in | round 2 | `desktop\versions\v3` |
 | 4 | `v4` | Version 3 with table9 compiled in place of table6. No other change. | table9, compiled in | round 2 | `desktop\versions\v4` |
 | 5 | `v5` | Version 4 with one rule: a play that wins the game on the board right now is taken, whatever the search says of the other plays. | table9, compiled in | round 2 | `desktop\versions\v5` |
+| 6 | `v6` | Version 5 that reads the opponent's plays: a choice model says how likely each play was from each hand the opponent could hold, and the deals searched are drawn by that weight (plays since the opponent's last draw). Bids are version 5's: the post table by the score is in the code but off (`SB_POST=table`). | table9, compiled in | round 2 plus the choice model (`models\round2-read`). **Without `read.bin` in the models folder it plays as version 5.** | `desktop\versions\v6` |
 
 ## What is known about each step
 
@@ -40,6 +41,16 @@ games won, before it builds a table or goes to the arena.
   slower lead an equally certain win (+50, a win in every sampled deal with every tile in view) and the tie went to
   the lower tile. With the rule, the same 39 deals: 532 of 532 led the scoring tile and won. Too rare to show in a duel.
   The cause behind it is not fixed: the search plans its own later moves as if it will see the hidden tiles.
+- **5 to 6, reading the opponent's plays.** The duel was played by the test build (`desktop\versions\read-test`
+  with `SB_READ=1` and `SB_POST=knots`, 10,000 games with pair seeds, 2026-12-16): 53.4% (95% range 52.6 to 54.1),
+  +0.22 chips a hand, 1.08 to 1.11 times the time per play. Version 6 is that build with the two settings as
+  defaults: the same moves on 1,226 decisions in 12 games (Linux, 2026-12-22); with `SB_READ=0`, or without
+  `read.bin`, the same moves as version 5. Against HaviEngine reading won 82.3% where version 5 won 81.5%
+  (10,000 games each), and with both sides playing a random tile one time in ten the reader still won 53.6%.
+- **5 to 6, what was left out.** The post table by the score is the more accurate estimate (no score off by 3
+  standard errors on 34,552 fresh deals, 12 of 91 before) but won nothing: 50.0% (49.5 to 50.4) on its own, and
+  reading with the table beat version 5 by 52.7% where reading alone made 53.4%. Planning without the hidden
+  tiles (`SB_PLAN`) showed no gain at equal time. Both stay in the code, off.
 - **The table.** Tables up to table9 were built from hands played by versions before 3. The 1-1 cell was
   measured directly with version 2 on 2026-12-12: 91.31% over 2,000,000 games against table9's 91.25.
 
