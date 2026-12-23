@@ -139,7 +139,7 @@ TrainResult train_mlp(Mlp& m, std::vector<MlpSample>& data, const TrainOptions& 
     TrainResult res;
     std::mt19937_64 rng(opt.seed);
     std::shuffle(data.begin(), data.end(), rng);
-    const size_t n_hold = std::min(data.size() / 2, std::max<size_t>(500, static_cast<size_t>(data.size() * opt.holdout)));
+    const size_t n_hold = opt.holdout <= 0 ? 0 : std::min(data.size() / 2, std::max<size_t>(500, static_cast<size_t>(data.size() * opt.holdout)));
     const size_t n_train = data.size() - n_hold;
     res.train_n = n_train;
     res.holdout_n = n_hold;
@@ -207,7 +207,10 @@ TrainResult train_mlp(Mlp& m, std::vector<MlpSample>& data, const TrainOptions& 
             }
         }
         res.holdout_mse = holdout_mse();
-        if (opt.verbose) {
+        if (opt.verbose && !n_hold) {
+            std::printf("    epoch %d/%d  train MSE %.4f\n", ep + 1, opt.epochs, loss / std::max<size_t>(1, (n_train / opt.batch) * opt.batch));
+            std::fflush(stdout);
+        } else if (opt.verbose) {
             std::printf("    epoch %d/%d  train MSE %.3f  held-out MSE %.3f (baseline %.3f)\n", ep + 1, opt.epochs,
                         loss / std::max<size_t>(1, (n_train / opt.batch) * opt.batch), res.holdout_mse, res.holdout_var);
             std::fflush(stdout);

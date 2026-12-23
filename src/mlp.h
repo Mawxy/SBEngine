@@ -63,7 +63,7 @@ struct TrainOptions {
     float lr = 1e-3f;
     int batch = 1024;
     int threads = 1;
-    float holdout = 0.05f;
+    float holdout = 0.05f;  // share of the rows kept out of training to report an error on; 0: none
     uint64_t seed = 1;
     bool verbose = true;
 };
