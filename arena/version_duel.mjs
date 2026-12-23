@@ -8,6 +8,7 @@
 //                               [--a-dets N] [--a-nodes N] [--b-dets N] [--b-nodes N]
 //                               [--a-bid-dets N] [--a-bid-nodes N] [--b-bid-dets N] [--b-bid-nodes N]
 //                               [--a-env NAME=VALUE,NAME=VALUE] [--b-env ...]
+//                               [--a-models DIR] [--b-models DIR]
 // --pair-seeds  both games of a pair give the engines the same search seed at the same point of the
 //            game (without it the seed also depends on which game of the pair it is). Two programs that
 //            would choose the same then DO choose the same, so the two games of a pair stay move for
@@ -18,7 +19,9 @@
 //
 // --a, --b   the two sbcli programs. A is the older version, B the newer: the report is B's result.
 // --bot      which Flightline both sides are: N- (no trained networks), N (trained, by chips),
-//            N+ (trained, by game equity; the default). Both get the same --models folder.
+//            N+ (trained, by game equity; the default). Both get the --models folder, unless
+//            --a-models or --b-models gives a side its own (the same program can then play itself
+//            with another set of networks).
 //
 // Games come in pairs: games 2k and 2k+1 are the same deals with the seats swapped, so the luck of
 // the tiles cancels inside a pair. Each game is held by both programs at once (sbcli "arena" with
@@ -57,20 +60,22 @@ const cfg = {
 const envOf = (s) => Object.fromEntries((s || "").split(",").filter(Boolean).map((kv) => { const i = kv.indexOf("="); return [kv.slice(0, i), kv.slice(i + 1)]; }));
 const sideOf = (k) => {
   const dets = +(args[k + "-dets"] ?? cfg.dets), nodes = +(args[k + "-nodes"] ?? cfg.nodes);
-  return { dets, nodes, bidDets: +(args[k + "-bid-dets"] ?? dets), bidNodes: +(args[k + "-bid-nodes"] ?? nodes), env: envOf(args[k + "-env"]), envText: args[k + "-env"] || "" };
+  return { dets, nodes, bidDets: +(args[k + "-bid-dets"] ?? dets), bidNodes: +(args[k + "-bid-nodes"] ?? nodes), env: envOf(args[k + "-env"]), envText: args[k + "-env"] || "", models: args[k + "-models"] ?? cfg.models };
 };
 cfg.side = { a: sideOf("a"), b: sideOf("b") };
 const sideText = (k) => { const x = cfg.side[k]; return `${x.dets}x${x.nodes}${x.bidDets !== x.dets || x.bidNodes !== x.nodes ? ` (bids ${x.bidDets}x${x.bidNodes})` : ""}${x.envText ? " " + x.envText : ""}`; };
 const sideLong = (k) => { const x = cfg.side[k]; return `${x.dets} deals x ${x.nodes} nodes${x.bidDets !== x.dets || x.bidNodes !== x.nodes ? ` (bids: ${x.bidDets} x ${x.bidNodes})` : ""}${x.envText ? " with " + x.envText : ""}`; };
 cfg.uneven = sideText("a") !== sideText("b") || sideText("a") !== `${cfg.dets}x${cfg.nodes}`;
 cfg.pairSeeds = !!args["pair-seeds"];
+// The models as the settings line and the report name them: one folder, or one for each side.
+cfg.modelsText = cfg.side.a.models === cfg.side.b.models ? cfg.side.a.models || "none" : `${cfg.aName} ${cfg.side.a.models || "none"}, ${cfg.bName} ${cfg.side.b.models || "none"}`;
 cfg.dir = args.dir ?? `duel-${cfg.aName}-${cfg.bName}`;
 
 if (args.worker) await workerMain(); else await masterMain();
 
 // ---------------------------------------------------------------- worker: plays the games it is sent
 function startEngine(exe, label, side) {
-  const proc = spawn(exe, [...(cfg.models && cfg.bot !== "N-" ? [cfg.models] : []), "--bot", cfg.bot], { env: { ...process.env, SB_THREADS: "1", ...side.env }, stdio: ["pipe", "pipe", "pipe"] });
+  const proc = spawn(exe, [...(side.models && cfg.bot !== "N-" ? [side.models] : []), "--bot", cfg.bot], { env: { ...process.env, SB_THREADS: "1", ...side.env }, stdio: ["pipe", "pipe", "pipe"] });
   const E = { label, side, models: "none (untrained)", id: "" };
   let errBuf = "";
   proc.stderr.on("data", (d) => { errBuf += d; const m = /Engine models: (.*)\r?\n/.exec(errBuf); if (m) E.models = m[1]; });
@@ -134,9 +139,10 @@ async function workerMain() {
 async function masterMain() {
   if (!cfg.a || !cfg.b) { console.error("--a PATH and --b PATH (two sbcli programs) are required"); process.exit(1); }
   for (const p of [cfg.a, cfg.b]) if (!fs.existsSync(p)) { console.error(`not found: ${p}`); process.exit(1); }
+  for (const k of ["a", "b"]) if (args[k + "-models"] && !fs.existsSync(args[k + "-models"])) { console.error(`not found: ${args[k + "-models"]}`); process.exit(1); }
   fs.mkdirSync(cfg.dir, { recursive: true });
   const csv = path.join(cfg.dir, "games.csv"), sbg = path.join(cfg.dir, "games.sbg"), hcsv = path.join(cfg.dir, "hands.csv");
-  const settings = `# ${cfg.aName} (${cfg.a}) against ${cfg.bName} (${cfg.b}), bot ${cfg.bot}, ${cfg.uneven ? `${cfg.aName} ${sideText("a")}, ${cfg.bName} ${sideText("b")}` : `${cfg.dets}x${cfg.nodes}`}, models ${cfg.models || "none"}, seed ${cfg.seed}${cfg.pairSeeds ? ", pair seeds" : ""}`;
+  const settings = `# ${cfg.aName} (${cfg.a}) against ${cfg.bName} (${cfg.b}), bot ${cfg.bot}, ${cfg.uneven ? `${cfg.aName} ${sideText("a")}, ${cfg.bName} ${sideText("b")}` : `${cfg.dets}x${cfg.nodes}`}, models ${cfg.modelsText}, seed ${cfg.seed}${cfg.pairSeeds ? ", pair seeds" : ""}`;
   const header = "game,b_seat,b_won,hands,pool_b,pool_a,net_chips_b,hand_nets_b,seconds,think_a,think_b,asked_a,asked_b";
   const rows = [];
   if (fs.existsSync(csv)) {
@@ -288,8 +294,8 @@ async function masterMain() {
       `- Games thrown out on errors this session: ${errors}.`,
       "",
       cfg.uneven
-        ? `Settings: both sides Flightline ${cfg.bot}; ${cfg.aName} ${sideLong("a")}; ${cfg.bName} ${sideLong("b")}; 1 thread per program, models ${cfg.models || "none"}, seed ${cfg.seed}${cfg.pairSeeds ? " (the same search seeds in both games of a pair)" : ""}, ${cfg.workers} games at a time.`
-        : `Settings: both sides Flightline ${cfg.bot}, ${cfg.dets} deals x ${cfg.nodes} nodes, 1 thread per program, models ${cfg.models || "none"}, seed ${cfg.seed}${cfg.pairSeeds ? " (the same search seeds in both games of a pair)" : ""}, ${cfg.workers} games at a time.`,
+        ? `Settings: both sides Flightline ${cfg.bot}; ${cfg.aName} ${sideLong("a")}; ${cfg.bName} ${sideLong("b")}; 1 thread per program, models ${cfg.modelsText}, seed ${cfg.seed}${cfg.pairSeeds ? " (the same search seeds in both games of a pair)" : ""}, ${cfg.workers} games at a time.`
+        : `Settings: both sides Flightline ${cfg.bot}, ${cfg.dets} deals x ${cfg.nodes} nodes, 1 thread per program, models ${cfg.modelsText}, seed ${cfg.seed}${cfg.pairSeeds ? " (the same search seeds in both games of a pair)" : ""}, ${cfg.workers} games at a time.`,
       ids ? `${cfg.aName}: ${cfg.a}, ${ids.a.id} [${ids.a.models}]. ${cfg.bName}: ${cfg.b}, ${ids.b.id} [${ids.b.models}].` : `${cfg.aName}: ${cfg.a}. ${cfg.bName}: ${cfg.b}.`,
       "",
       ...(thinkLine ? [thinkLine, ""] : []),
