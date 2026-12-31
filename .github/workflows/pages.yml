@@ -1,6 +1,9 @@
-# The public analysis page: https://mawxy.github.io/SBEngine/
-# It is gui/spectacular-bid.html and nothing else. The page holds the engine as WebAssembly,
-# so every search runs in the visitor's browser and there is no server behind it.
+# The public analysis site: https://mawxy.github.io/SBEngine/
+# One page a game, put together by site/build_site.py, which adds the game chooser to each:
+#   /              Spectacular Bid     gui/spectacular-bid.html
+#   /partnership/  Latin Partnership   gui/partnership-dominoes.html
+# Each page holds its engine as WebAssembly, so every search runs in the visitor's browser
+# and there is no server behind it.
 # One-time setup on GitHub: Settings > Pages > Build and deployment > Source: GitHub Actions.
 name: Analysis page
 
@@ -9,6 +12,8 @@ on:
     branches: [main]
     paths:
       - gui/spectacular-bid.html
+      - gui/partnership-dominoes.html
+      - site/**
       - .github/workflows/pages.yml
   workflow_dispatch:
 
@@ -29,10 +34,8 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
-      - name: The page as the site's index
-        run: |
-          mkdir _site
-          cp gui/spectacular-bid.html _site/index.html
+      - name: Put the site together
+        run: python3 site/build_site.py --out _site
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:
