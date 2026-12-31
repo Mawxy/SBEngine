@@ -1,0 +1,662 @@
+<title>Partnership Dominoes engine</title>
+<meta name="claude:search" content="A partnership dominoes table where you play with an engine partner against two engine opponents, watch four engines play, or enter a real game to get the engine's best move. Shows a green felt table with ivory tiles, a chess-style evaluation bar in blue and red, the score race to 100, and a ranked list of moves with expected points and win chances. Also called Latin dominoes, domino whist, or a double-six block game for four.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Barlow:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE everyday: a game you play and a tool you study with
+   IDEA a domino club table: felt, ivory tiles, a score race chalked to 100
+   PICTURE the table itself, four seats around the snaking line of tiles, with the eval bar standing at its edge
+   COLOUR white chrome, felt green table, ivory tiles, Team 1 blue, Team 2 red, gold for your turn
+   TYPE Barlow Condensed 700 for titles and figures + Barlow for text
+   LAYOUT laptop: table 60% left with the eval bar, panel right (score, controls, moves, log); phone: score, table, hand, panel */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0d1311);--ink:light-dark(#14201b,#e6ece9);--mute:light-dark(#5b6b64,#9aaba3);--line:light-dark(#dde5e1,#26332e);--panel:light-dark(#f5f8f6,#141d19);--felt:light-dark(#17573f,#0f3a2a);--felt2:light-dark(#1c6449,#134634);--ivory:#fbf8ef;--pip:#1b1b1b;--t1:light-dark(#2563c9,#5b8ff0);--t2:light-dark(#cf3b33,#f0675f);--gold:#f2b632}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 Barlow,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,.big{font-family:"Barlow Condensed",Barlow,sans-serif;font-weight:700;letter-spacing:-.01em;line-height:1.05;margin:0}
+h1{font-size:clamp(28px,4vw,40px)}
+h2{font-size:20px;margin-bottom:8px}
+button,select,input{font:inherit;color:inherit}
+button{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;min-height:40px;font-weight:600}
+button:hover{border-color:var(--mute)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+button.primary{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:disabled{opacity:.45;cursor:default}
+select,input[type=number]{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 8px;font-size:16px;min-height:40px}
+.wrap{padding-left:max(4vw,16px,env(safe-area-inset-left,0px));padding-right:max(4vw,16px,env(safe-area-inset-right,0px));padding-block:20px 40px;max-width:1340px;margin:0 auto}
+.top{display:flex;flex-wrap:wrap;align-items:end;justify-content:space-between;gap:12px;margin-bottom:14px}
+.tabs{display:flex;gap:4px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:4px}
+.tabs button{border:0;background:transparent;min-height:36px}
+.tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:20px;align-items:start}
+@media(max-width:880px){.grid{grid-template-columns:minmax(0,1fr)}}
+.board{display:flex;gap:10px}
+.evalbar{width:30px;flex:none;border-radius:8px;overflow:hidden;position:relative;background:var(--t2);display:flex;flex-direction:column;justify-content:flex-end}
+.evalbar .fill{background:var(--t1);transition:height .5s}
+.evalbar .lab{position:absolute;left:0;right:0;text-align:center;font:700 12px "Barlow Condensed",sans-serif;color:#fff}
+.evalbar .lab.b{bottom:6px}.evalbar .lab.t{top:6px}
+.table{flex:1;background:radial-gradient(ellipse at 50% 45%,var(--felt2),var(--felt));border-radius:18px;padding:12px;display:grid;grid-template-columns:minmax(64px,auto) minmax(0,1fr) minmax(64px,auto);grid-template-rows:auto minmax(260px,1fr) auto;grid-template-areas:". top ." "left center right" "bottom bottom bottom";gap:8px;color:#eef5f1;box-shadow:inset 0 0 0 6px color-mix(in srgb,#000 22%,var(--felt))}
+.seat{display:flex;flex-direction:column;align-items:center;gap:6px;padding:6px;border-radius:12px;border:2px solid transparent;transition:border-color .2s}
+.seat.turn{border-color:var(--gold)}
+.seat .name{font:700 15px "Barlow Condensed",sans-serif;display:flex;gap:6px;align-items:center;white-space:nowrap}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block}
+.seat .tiles{display:flex;flex-wrap:wrap;gap:3px;justify-content:center}
+@media(min-width:601px){.seat.left .tiles,.seat.right .tiles{flex-direction:column;align-items:center}}
+svg.tile.dim{opacity:.5}
+.seat .sub{font-size:12px;color:#cfe2d8;text-align:center}
+.bubble{background:var(--ivory);color:#111;border-radius:6px;padding:1px 7px;font:700 13px "Barlow Condensed",sans-serif;white-space:nowrap}
+.bubble.knock{background:#f6d27a}
+.s-top{grid-area:top}.s-left{grid-area:left;align-self:center}.s-right{grid-area:right;align-self:center}.s-bottom{grid-area:bottom}
+.center{grid-area:center;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:8px;position:relative}
+.chain{width:100%;display:flex;flex-direction:column;gap:6px}
+.row{display:flex;align-items:center;gap:2px}
+.row.rev{flex-direction:row-reverse}
+.endinfo{font:600 13px Barlow,sans-serif;color:#cfe2d8}
+.msg{font:700 18px "Barlow Condensed",sans-serif;text-align:center;color:#fff;min-height:22px}
+svg.tile{display:block;flex:none}
+svg.tile.click{cursor:pointer}
+svg.tile.click:hover{transform:translateY(-3px)}
+svg.tile{transition:transform .12s}
+.hand{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;min-height:50px}
+.choose{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;align-items:center;font-weight:600}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
+.score{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+.team .big{font-size:44px}
+.team .lbl{font-weight:600;font-size:14px;display:flex;gap:6px;align-items:center}
+.race{height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin-top:4px}
+.race i{display:block;height:100%}
+.meta{color:var(--mute);font-size:13px;margin-top:8px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.ctl label{display:flex;gap:6px;align-items:center;font-size:14px}
+.moves{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.moves th{text-align:right;font-size:12px;color:var(--mute);font-weight:600;padding:4px 6px;border-bottom:1px solid var(--line)}
+.moves th:first-child,.moves td:first-child{text-align:left}
+.moves td{text-align:right;padding:5px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+.moves tr.best td{font-weight:700}
+.moves tr.best td:first-child::after{content:" best";color:var(--gold);font-size:12px}
+.pos{color:var(--t1)}.neg{color:var(--t2)}
+.log{display:flex;flex-wrap:wrap;gap:4px;max-height:180px;overflow:auto}
+.log span{border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:13px;white-space:nowrap}
+.picker{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;justify-items:center}
+.picker svg{cursor:pointer;border-radius:4px}
+.picker svg.off{opacity:.25;cursor:default}
+.picker svg.sel{outline:3px solid var(--gold)}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(9em,1fr));gap:10px;margin-bottom:10px}
+.form label{display:flex;flex-direction:column;font-size:13px;color:var(--mute);gap:3px}
+.overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:2}
+.card{background:var(--bg);color:var(--ink);border-radius:14px;padding:16px 18px;box-shadow:0 8px 28px rgba(0,0,0,.35);max-width:360px;text-align:center}
+.card .big{font-size:32px}
+.thinking{font-size:13px;color:var(--mute)}
+.err{color:var(--t2);font-weight:600;font-size:14px;min-height:20px}
+details summary{cursor:pointer;font-weight:600}
+@media(max-width:600px){.table{grid-template-columns:repeat(3,minmax(0,1fr));padding:8px;grid-template-rows:auto minmax(170px,1fr) auto;grid-template-areas:"left top right" "center center center" "bottom bottom bottom"}.seat{padding:4px}.seat .name{flex-wrap:wrap;justify-content:center;white-space:normal;font-size:14px}.s-left,.s-right{align-self:start}.evalbar{width:22px}.team .big{font-size:36px}}
+</style>
+
+<div class="wrap">
+  <div class="top">
+    <div>
+      <h1>Partnership dominoes</h1>
+      <div class="meta" id="rulesline">Double-six, four players, partners sit opposite.</div>
+    </div>
+    <div class="tabs" role="tablist">
+      <button id="tab-play" aria-pressed="true">Play</button>
+      <button id="tab-watch" aria-pressed="false">Watch bots</button>
+      <button id="tab-table" aria-pressed="false">At the table</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div>
+      <div class="board">
+        <div class="evalbar" id="evalbar" title="Engine evaluation: blue favors Team 1, red favors Team 2">
+          <div class="fill" id="evalfill" style="height:50%"></div>
+          <div class="lab t" id="evaltop"></div><div class="lab b" id="evalbot"></div>
+        </div>
+        <div class="table" id="table">
+          <div class="seat s-top" id="seat-top"></div>
+          <div class="seat s-left left" id="seat-left"></div>
+          <div class="center">
+            <div class="msg" id="msg">Loading engine...</div>
+            <div class="chain" id="chain"></div>
+            <div class="endinfo" id="ends"></div>
+            <div class="overlay" id="overlay" hidden></div>
+          </div>
+          <div class="seat s-right right" id="seat-right"></div>
+          <div class="seat s-bottom" id="seat-bottom"></div>
+        </div>
+      </div>
+      <div class="choose" id="choose" style="margin-top:10px"></div>
+      <div class="err" id="err"></div>
+      <div class="panel" id="tablepanel" hidden></div>
+    </div>
+
+    <div>
+      <div class="panel">
+        <div class="score">
+          <div class="team"><div class="lbl"><span class="dot" style="background:var(--t1)"></span><span id="t1name">Team 1 · You & Seat 3</span></div><div class="big" id="sc1">0</div><div class="race"><i id="race1" style="background:var(--t1);width:0"></i></div></div>
+          <div class="team"><div class="lbl"><span class="dot" style="background:var(--t2)"></span><span id="t2name">Team 2 · Seats 2 & 4</span></div><div class="big" id="sc2">0</div><div class="race"><i id="race2" style="background:var(--t2);width:0"></i></div></div>
+        </div>
+        <div class="meta" id="handline"></div>
+        <div class="meta" id="evalline"></div>
+      </div>
+
+      <div class="panel">
+        <div class="ctl" id="controls"></div>
+      </div>
+
+      <div class="panel">
+        <h2 id="anatitle">Engine</h2>
+        <div class="thinking" id="thinking"></div>
+        <div class="scroll"><table class="moves" id="moves"></table></div>
+      </div>
+
+      <div class="panel">
+        <h2>This hand</h2>
+        <div class="log" id="log"></div>
+        <h2 style="margin-top:12px">Hands</h2>
+        <div class="log" id="history"></div>
+      </div>
+
+      <div class="panel">
+        <details>
+          <summary>Rules and engine settings</summary>
+          <div class="form" style="margin-top:10px">
+            <label>Rules<select id="preset">
+              <option value="pagat">Pagat standard (100, losers' tiles)</option>
+              <option value="fid">Federation FID (200, all tiles)</option>
+              <option value="mexican">Mexican (winner starts)</option>
+              <option value="colombian">Colombian (blocker wins ties)</option>
+            </select></label>
+            <label>Engine plays for<select id="objective"><option value="points">Most points this hand</option><option value="equity">Best chance to win the match</option></select></label>
+            <label>Strength<select id="strength"><option value="16">Quick (16 deals)</option><option value="32" selected>Standard (32 deals)</option><option value="96">Strong (96 deals)</option></select></label>
+            <label>Bot speed<select id="speed"><option value="1200">Slow</option><option value="600" selected>Normal</option><option value="150">Fast</option></select></label>
+          </div>
+          <div class="ctl">
+            <label><input type="checkbox" id="opt-bar" checked> Eval bar</label>
+            <label><input type="checkbox" id="opt-hint"> Show engine moves on my turn</label>
+            <label><input type="checkbox" id="opt-all"> Eval sees all hands</label>
+          </div>
+          <p class="meta">Evaluations are from Team 1's side: + favors Team 1 (blue), − favors Team 2 (red). Points are the expected hand result under the engine's play; match is the chance to reach the target first. Changing the rules starts a new match.</p>
+        </details>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script type="application/octet-stream" id="pd-wasm">/*PD_WASM_B64*/</script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------------- engine ----------------
+const WORKER_SRC = `
+let ex, mem; const enc = new TextEncoder(), dec = new TextDecoder();
+function wasi(){ const dv = () => new DataView(mem.buffer); return new Proxy({
+  proc_exit: c => { throw new Error('exit ' + c); },
+  environ_sizes_get: (a,b) => { dv().setUint32(a,0,true); dv().setUint32(b,0,true); return 0; },
+  args_sizes_get: (a,b) => { dv().setUint32(a,0,true); dv().setUint32(b,0,true); return 0; },
+  clock_time_get: (id,p,out) => { dv().setBigUint64(out, BigInt(Math.round(performance.now()*1e6)), true); return 0; },
+  random_get: (p,n) => { crypto.getRandomValues(new Uint8Array(mem.buffer,p,n)); return 0; },
+  fd_write: (fd,iov,n,out) => { dv().setUint32(out,0,true); return 0; }
+}, { get: (t,k) => t[k] || (() => 0) }); }
+async function boot(b64){ const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  const m = await WebAssembly.instantiate(bin, { wasi_snapshot_preview1: wasi() });
+  ex = m.instance.exports; mem = ex.memory; ex._initialize && ex._initialize(); }
+function cmd(s){ const b = enc.encode(s); const p = ex.pd_alloc(b.length); const u = new Uint8Array(mem.buffer, p, b.length+1); u.set(b); u[b.length] = 0;
+  const r = ex.pd_command(p); ex.pd_free(p); return dec.decode(new Uint8Array(mem.buffer, r, ex.pd_reply_len()).slice()); }
+self.onmessage = async e => { const d = e.data;
+  if (d.init) { try { await boot(d.init); self.postMessage({ready:true}); } catch (err) { self.postMessage({fail:String(err)}); } return; }
+  let reply; try { reply = cmd(d.cmd); } catch (err) { reply = JSON.stringify({ok:false,error:String(err)}); }
+  self.postMessage({id:d.id, reply}); };
+`;
+const Engine = {
+  native: !!window.PD_NATIVE, worker: null, local: null, q: Promise.resolve(), n: 0, pend: {},
+  async init() {
+    if (this.native) { setInterval(() => fetch('/ping').catch(() => {}), 5000); return; }
+    const b64 = $('pd-wasm').textContent.trim();
+    try {
+      this.worker = new Worker(URL.createObjectURL(new Blob([WORKER_SRC], {type:'text/javascript'})));
+      await new Promise((res, rej) => {
+        const t = setTimeout(() => rej('timeout'), 15000);
+        this.worker.onmessage = e => { if (e.data.ready) { clearTimeout(t); res(); } else if (e.data.fail) { clearTimeout(t); rej(e.data.fail); } };
+        this.worker.onerror = e => { clearTimeout(t); rej(e.message || 'worker error'); };
+        this.worker.postMessage({init: b64});
+      });
+      this.worker.onmessage = e => { const f = this.pend[e.data.id]; delete this.pend[e.data.id]; f && f(e.data.reply); };
+    } catch (e) {
+      // No workers here: run the engine on the page itself.
+      this.worker = null;
+      const fake = {}; const fn = new Function('self', WORKER_SRC + '; return {boot, cmd};');
+      this.local = fn(fake); await this.local.boot(b64);
+    }
+  },
+  call(c) {
+    const run = () => {
+      if (this.native) return fetch('/cmd', {method:'POST', body:c}).then(r => r.text());
+      if (this.local) return Promise.resolve(this.local.cmd(c));
+      return new Promise(res => { const i = ++this.n; this.pend[i] = res; this.worker.postMessage({id:i, cmd:c}); });
+    };
+    const p = this.q.then(run).then(t => JSON.parse(t));
+    this.q = p.catch(() => {});
+    return p;
+  }
+};
+
+// ---------------- tiles ----------------
+const PIPS = {0:[],1:[[1,1]],2:[[0,0],[2,2]],3:[[0,0],[1,1],[2,2]],4:[[0,0],[0,2],[2,0],[2,2]],5:[[0,0],[0,2],[1,1],[2,0],[2,2]],6:[[0,0],[1,0],[2,0],[0,2],[1,2],[2,2]]};
+function half(n, x, y, s) {
+  const r = s * 0.09, g = s * 0.26;
+  return PIPS[n].map(([i, j]) => `<circle cx="${x + s/2 + (i-1)*g}" cy="${y + s/2 + (j-1)*g}" r="${r}" fill="var(--pip)"/>`).join('');
+}
+// tile "a-b": a drawn first (left or top)
+function tileSVG(str, s, o = {}) {
+  const [a, b] = str.split('-').map(Number);
+  const v = !!o.vertical, w = v ? s : 2*s, h = v ? 2*s : s;
+  const cls = ['tile', o.click ? 'click' : '', o.cls || ''].join(' ');
+  const data = o.data ? ` data-t="${esc(o.data)}"` : '';
+  if (o.back) return `<svg class="${cls}" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><rect x=".5" y=".5" width="${w-1}" height="${h-1}" rx="${s*.14}" fill="#0b2a1f" stroke="#cfe2d8" stroke-opacity=".5"/><rect x="${s*.18}" y="${s*.18}" width="${w-s*.36}" height="${h-s*.36}" rx="${s*.08}" fill="none" stroke="#cfe2d8" stroke-opacity=".25"/></svg>`;
+  const ring = o.glow ? `<rect x="1" y="1" width="${w-2}" height="${h-2}" rx="${s*.14}" fill="none" stroke="var(--gold)" stroke-width="2.5"/>` : '';
+  const line = v ? `<line x1="${s*.15}" y1="${s}" x2="${s*.85}" y2="${s}" stroke="#bbb4a2"/>` : `<line x1="${s}" y1="${s*.15}" x2="${s}" y2="${s*.85}" stroke="#bbb4a2"/>`;
+  return `<svg class="${cls}"${data} width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><rect x=".5" y=".5" width="${w-1}" height="${h-1}" rx="${s*.14}" fill="var(--ivory)" stroke="#a49c88"/>${line}${half(a,0,0,s)}${v ? half(b,0,s,s) : half(b,s,0,s)}${ring}</svg>`;
+}
+
+// ---------------- app state ----------------
+const S = { mode: 'play', st: null, busy: false, runId: 0, evalv: null, ana: null, pickSel: new Set(), pendingTile: null, tableSetup: true };
+const seatName = s => s === bottomSeat() && S.mode !== 'watch' ? 'You' : 'Seat ' + s;
+const teamOf = s => (s - 1) % 2;  // 0 = Team 1
+const bottomSeat = () => S.mode === 'table' && S.st && S.st.me ? S.st.me : 1;
+
+function fmt(x, d = 1) { const v = Number(x); return (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(d); }
+function pct(x) { return Math.round(Number(x) * 100) + '%'; }
+
+async function refresh() {
+  S.st = await Engine.call('state ' + (S.mode === 'watch' ? 'all' : String(bottomSeat())));
+  render();
+}
+
+function seatHTML(s, pos) {
+  const st = S.st, i = s - 1;
+  const turn = st.status === 'play' && st.turn === s;
+  const team = teamOf(s);
+  const hand = st.hands ? st.hands[i] : null;
+  const vert = pos === 'left' || pos === 'right';
+  const size = pos === 'bottom' ? (innerWidth < 600 ? 22 : 30) : (innerWidth < 600 ? 9 : 12);
+  let tiles = '';
+  if (pos === 'bottom' && hand && S.mode !== 'watch') {
+    const legal = st.status === 'play' && st.turn === s ? st.legal : [];
+    tiles = '<div class="hand">' + hand.map(t => {
+      const can = legal.some(m => m.replace(/[LR]$/, '') === t);
+      const best = S.ana && S.ana.seat === s && S.ana.best && S.ana.best.replace(/[LR]$/, '') === t && $('opt-hint').checked;
+      return tileSVG(t, size, { click: can, data: can ? t : '', glow: best, cls: legal.length && !can ? 'dim' : '' });
+    }).join('') + '</div>';
+  } else if (hand) {
+    tiles = '<div class="tiles">' + hand.map(t => tileSVG(t, size, { vertical: vert })).join('') + '</div>';
+  } else {
+    const n = st.counts[i];
+    tiles = '<div class="tiles">' + Array.from({ length: n }, () => tileSVG('0-0', size, { back: true, vertical: vert })).join('') + '</div>';
+  }
+  const lastMove = [...st.log].reverse().find(l => l.seat === s);
+  const lastIdx = st.log.length - 1;
+  const recent = lastMove && st.log.slice(-4).includes(lastMove);
+  const bubble = recent ? `<span class="bubble ${lastMove.move === 'pass' ? 'knock' : ''}">${lastMove.move === 'pass' ? 'Knock' : esc(lastMove.move)}</span>` : '';
+  const voids = st.voids[i].length ? `<div class="sub">no ${st.voids[i].join(', ')}</div>` : '';
+  const starter = st.starter === s ? ' · leads' : '';
+  void lastIdx;
+  return `<div class="name"><span class="dot" style="background:var(--t${team + 1})"></span>${esc(seatName(s))}<span style="font-weight:600;opacity:.8">${starter}</span>${bubble}</div>${tiles}${voids}`;
+}
+
+function renderChain() {
+  const st = S.st, box = $('chain');
+  const W = box.clientWidth || 400;
+  const n = st.chain.length;
+  if (!n) { box.innerHTML = ''; return; }
+  let s = Math.max(11, Math.min(26, Math.floor(W * 2.6 / (n * 2.15 + 2))));
+  const widthOf = t => { const [a, b] = t.split('-'); return (a === b ? s : 2 * s) + 2; };
+  // snake into rows that fit the width; odd rows run right to left
+  const rows = [[]]; let used = 0;
+  st.chain.forEach((t, k) => {
+    const w = widthOf(t);
+    if (used + w > W && rows[rows.length - 1].length) { rows.push([]); used = 0; }
+    rows[rows.length - 1].push([t, k]); used += w;
+  });
+  box.innerHTML = rows.map((r, ri) => `<div class="row ${ri % 2 ? 'rev' : ''}" style="justify-content:flex-start">` + r.map(([t, k]) => {
+    const [a, b] = t.split('-');
+    const shown = ri % 2 ? b + '-' + a : t;
+    const end = k === 0 || k === n - 1;
+    return tileSVG(shown, s, { vertical: a === b, glow: end && st.status === 'play' });
+  }).join('') + '</div>').join('');
+}
+
+function render() {
+  const st = S.st;
+  if (!st || !st.ok) return;
+  const b = bottomSeat();
+  const pos = { bottom: b, right: (b % 4) + 1, top: ((b + 1) % 4) + 1, left: ((b + 2) % 4) + 1 };
+  for (const [p, s] of Object.entries(pos)) {
+    const el = $('seat-' + p);
+    if (st.mode === 'none') { el.innerHTML = ''; continue; }
+    el.innerHTML = seatHTML(s, p);
+    el.classList.toggle('turn', st.status === 'play' && st.turn === s);
+  }
+  $('sc1').textContent = st.score[0]; $('sc2').textContent = st.score[1];
+  $('race1').style.width = Math.min(100, st.score[0] / st.target * 100) + '%';
+  $('race2').style.width = Math.min(100, st.score[1] / st.target * 100) + '%';
+  const meTeam1 = teamOf(b) === 0;
+  $('t1name').textContent = S.mode === 'watch' ? 'Team 1 · Seats 1 & 3' : (meTeam1 ? 'Team 1 · You & Seat ' + (((b + 1) % 4) + 1) : 'Team 1 · Seats 1 & 3');
+  $('t2name').textContent = S.mode === 'watch' ? 'Team 2 · Seats 2 & 4' : (!meTeam1 ? 'Team 2 · You & Seat ' + (((b + 1) % 4) + 1) : 'Team 2 · Seats 2 & 4');
+  const r = st.rules;
+  $('rulesline').textContent = `Double-six, four players, partners opposite. Playing to ${r.target}; winners score ${r.scoring === 'all' ? 'every unplayed tile' : "the losers' tiles"}; ${r.first === '66' ? 'first hand opens with the 6-6' : 'any opening tile'}; next hand ${r.start === 'rotate' ? 'starts with the next player' : 'starts with the winner'}; tied block: ${r.tie === 'none' ? 'no score' : r.tie === 'starter' ? 'starting team wins' : 'blocking team wins'}.`;
+  if (st.mode !== 'none') $('handline').textContent = `Hand ${st.hand} · ${seatName(st.starter)} led${st.first66 ? ' the 6-6' : ''} · ${st.status === 'play' ? seatName(st.turn) + ' to play' : st.status === 'handover' ? 'hand over' : 'match over'}`;
+  if (st.mode !== 'none') {
+    $('msg').textContent = S.flash || (st.status !== 'play' ? '' : st.turn === b && S.mode !== 'watch' ? 'Your turn' : seatName(st.turn) + ' to play');
+  }
+  renderChain();
+  $('ends').textContent = st.ends ? `Open ends ${st.ends[0]} and ${st.ends[1]}` : '';
+  $('log').innerHTML = st.log.map(l => `<span style="border-color:var(--t${teamOf(l.seat) + 1})">${esc(seatName(l.seat))} ${l.move === 'pass' ? 'knock' : esc(l.move)}</span>`).join('') || '<span>No plays yet</span>';
+  $('history').innerHTML = st.history.map(h => `<span>${h.hand}: ${h.winner ? 'Team ' + h.winner + ' +' + h.points : 'no score'}${h.blocked ? ' (block)' : ''} · ${h.score[0]}–${h.score[1]}</span>`).join('') || '<span>None yet</span>';
+  renderOverlay();
+  renderChoose();
+  renderTablePanel();
+  renderControls();
+  renderEvalBar();
+  renderAnalysis();
+  const hand = document.querySelector('#seat-bottom .hand');
+  if (hand) hand.onclick = e => { const t = e.target.closest('svg[data-t]'); if (t && t.dataset.t) clickTile(t.dataset.t); };
+}
+
+function renderOverlay() {
+  const st = S.st, ov = $('overlay');
+  if (st.mode === 'none') { ov.hidden = false; ov.innerHTML = `<div class="card"><div class="big">Ready</div><p>Start a match from the controls.</p></div>`; return; }
+  if (st.status === 'play') { ov.hidden = true; return; }
+  const res = st.result || {};
+  let head = '', body = '';
+  if (st.mode === 'table' && res.winner === undefined) { ov.hidden = true; return; }
+  if (res.winner > 0) head = `Team ${res.winner} +${res.points}`; else head = 'No score';
+  body = res.domino ? `${esc(seatName(res.domino))} went out.` : `Blocked.` ;
+  if (res.pips) body += ` Pips left: Team 1 ${res.pips[0]}, Team 2 ${res.pips[1]}.`;
+  if (res.tiebreak) body += ' Tied pips, settled by the tie rule.';
+  if (st.status === 'matchover') { head = `Team ${st.match_winner} wins the match`; body = `${st.score[0]} to ${st.score[1]}.`; }
+  const btn = st.status === 'matchover' ? '<button class="primary" id="ov-new">New match</button>' : (st.mode === 'match' && S.mode === 'play' ? '<button class="primary" id="ov-next">Next hand</button>' : '');
+  ov.hidden = false;
+  ov.innerHTML = `<div class="card"><div class="big" style="color:var(--t${res.winner || 1})">${esc(head)}</div><p>${body}</p>${btn}</div>`;
+  if ($('ov-next')) $('ov-next').onclick = () => nextHand();
+  if ($('ov-new')) $('ov-new').onclick = () => newMatch();
+}
+
+function renderChoose() {
+  const el = $('choose');
+  if (!S.pendingTile) { el.innerHTML = ''; return; }
+  const st = S.st;
+  el.innerHTML = `Play ${esc(S.pendingTile)} on <button id="ch-l">left end (${st.ends[0]})</button><button id="ch-r">right end (${st.ends[1]})</button><button id="ch-x">Cancel</button>`;
+  $('ch-l').onclick = () => submitMove(S.pendingTile + 'L');
+  $('ch-r').onclick = () => submitMove(S.pendingTile + 'R');
+  $('ch-x').onclick = () => { S.pendingTile = null; renderChoose(); };
+}
+
+function renderEvalBar() {
+  const on = $('opt-bar').checked, bar = $('evalbar');
+  bar.style.visibility = on ? 'visible' : 'hidden';
+  const e = S.evalv;
+  if (!e || !S.st || S.st.status !== 'play') {
+    if (!e) { $('evalfill').style.height = '50%'; $('evaltop').textContent = ''; $('evalbot').textContent = ''; $('evalline').textContent = ''; }
+    return;
+  }
+  const f = 0.5 + 0.5 * Math.tanh(e.points / 22);
+  $('evalfill').style.height = (f * 100).toFixed(1) + '%';
+  const short = fmt(e.points, Math.abs(e.points) >= 10 ? 0 : 1);
+  $('evalbot').textContent = e.points >= 0 ? short : '';
+  $('evaltop').textContent = e.points < 0 ? short : '';
+  $('evalline').textContent = `Eval ${fmt(e.points)} points for Team 1 (${e.viewer === 'all' ? 'all hands seen' : (+e.viewer === bottomSeat() && S.mode !== 'watch' ? 'your view' : seatName(+e.viewer) + "'s view")}) · Team 1 wins the hand ${pct(e.pwin)}, loses ${pct(e.plose)} · match ${pct(e.match)}`;
+}
+
+function renderAnalysis() {
+  const a = S.ana, el = $('moves');
+  if (!a || !a.moves) { el.innerHTML = ''; return; }
+  const who = seatName(a.seat);
+  $('anatitle').textContent = `Engine · ${who}${a.played ? ' played ' + a.played : ''}`;
+  if (a.forced) { el.innerHTML = `<tr><td>${esc(a.moves[0].move === 'pass' ? 'Knock: no tile fits' : 'Only one legal play: ' + a.moves[0].move)}</td></tr>`; return; }
+  el.innerHTML = `<tr><th>Move</th><th>Points</th><th>Win hand</th><th>Win match</th></tr>` + a.moves.map((m, k) => {
+    const c = m.mean > 0.05 ? 'pos' : m.mean < -0.05 ? 'neg' : '';
+    return `<tr class="${k === 0 ? 'best' : ''}"><td>${esc(m.move)}</td><td class="${c}">${fmt(m.mean)}</td><td>${pct(m.pwin)}</td><td>${pct(m.match)}</td></tr>`;
+  }).join('') + `<tr><td colspan="4" style="text-align:left;color:var(--mute);font-size:12px;white-space:normal">For ${a.seat === bottomSeat() && S.mode !== 'watch' ? 'your' : esc(who) + "'s"} team. ${a.samples} deals of the hidden tiles, each solved to the end of the hand${a.exact ? '' : ' (some cut short)'} · ${Math.round(a.ms)} ms</td></tr>`;
+}
+
+function renderControls() {
+  const el = $('controls'), st = S.st;
+  if (S.mode === 'play') {
+    el.innerHTML = `<button class="primary" id="c-new">New match</button><button id="c-back">Take back</button><button id="c-hint">Engine's move</button>`;
+    $('c-new').onclick = () => newMatch();
+    $('c-back').onclick = () => takeBack();
+    $('c-hint').onclick = () => hintNow();
+    $('c-back').disabled = !st || !st.log || !st.log.some(l => l.seat === 1) || S.busy;
+    $('c-hint').disabled = !st || st.status !== 'play' || st.turn !== 1 || S.busy;
+  } else if (S.mode === 'watch') {
+    el.innerHTML = `<button class="primary" id="c-new">New match</button><button id="c-run">${S.watching ? 'Pause' : 'Play'}</button><button id="c-step">Step</button>`;
+    $('c-new').onclick = () => newMatch();
+    $('c-run').onclick = () => { S.watching = !S.watching; renderControls(); if (S.watching) watchLoop(); };
+    $('c-step').onclick = () => { S.watching = false; stepBot(); };
+    $('c-step').disabled = S.busy;
+  } else {
+    el.innerHTML = `<button class="primary" id="c-setup">New hand setup</button><button id="c-undo">Undo</button><button id="c-ana">Analyze my move</button>`;
+    $('c-setup').onclick = () => { S.tableSetup = true; render(); };
+    $('c-undo').onclick = async () => { const r = await Engine.call('undo'); if (!r.ok) showErr(r.error); await afterChange(); };
+    $('c-ana').onclick = () => hintNow();
+    $('c-undo').disabled = !st || !st.log || !st.log.length;
+    $('c-ana').disabled = !st || st.status !== 'play' || st.turn !== st.me;
+  }
+}
+
+// ---------------- table (real game) mode ----------------
+const ALL = []; for (let a = 0; a < 7; a++) for (let b = a; b < 7; b++) ALL.push(a + '-' + b);
+function renderTablePanel() {
+  const p = $('tablepanel'), st = S.st;
+  if (S.mode !== 'table') { p.hidden = true; return; }
+  p.hidden = false;
+  if (S.tableSetup || !st || st.mode !== 'table') {
+    const me = S.tMe || 1, starter = S.tStarter || 1;
+    p.innerHTML = `<h2>Enter your hand</h2><div class="form">
+      <label>Your seat<select id="t-me">${[1,2,3,4].map(s => `<option ${s === me ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+      <label>Seat that leads<select id="t-st">${[1,2,3,4].map(s => `<option ${s === starter ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+      <label>Opening<select id="t-66"><option value="0">Any tile</option><option value="1" ${S.t66 ? 'selected' : ''}>Must be the 6-6</option></select></label>
+      <label>Team 1 score<input type="number" id="t-s1" min="0" value="${st && st.score ? st.score[0] : 0}"></label>
+      <label>Team 2 score<input type="number" id="t-s2" min="0" value="${st && st.score ? st.score[1] : 0}"></label></div>
+      <p class="meta">Tap your seven tiles (${S.pickSel.size} of 7 chosen). Seats go counter-clockwise; Team 1 is Seats 1 and 3.</p>
+      <div class="picker" id="t-pick">${ALL.map(t => tileSVG(t, 18, { vertical: true, data: t, cls: S.pickSel.has(t) ? 'sel' : '' })).join('')}</div>
+      <div class="ctl" style="margin-top:10px"><button class="primary" id="t-go" ${S.pickSel.size === 7 ? '' : 'disabled'}>Start hand</button><button id="t-clear">Clear</button></div>`;
+    $('t-pick').onclick = e => { const t = e.target.closest('svg[data-t]'); if (!t) return; const v = t.dataset.t; if (S.pickSel.has(v)) S.pickSel.delete(v); else if (S.pickSel.size < 7) S.pickSel.add(v); renderTablePanel(); };
+    ['t-me','t-st','t-66'].forEach(id => $(id).onchange = () => { S.tMe = +$('t-me').value; S.tStarter = +$('t-st').value; S.t66 = $('t-66').value === '1'; });
+    $('t-clear').onclick = () => { S.pickSel.clear(); renderTablePanel(); };
+    $('t-go').onclick = startTableHand;
+    return;
+  }
+  if (st.status === 'handover' && st.result && st.result.winner === undefined) {
+    const r = st.result;
+    const sw = r.suggest_team || 0, sp = r.suggest_points >= 0 ? r.suggest_points : '';
+    p.innerHTML = `<h2>${r.blocked ? 'Blocked' : esc(seatName(r.domino)) + ' went out'}</h2><p class="meta">Enter the result as scored at the table.</p><div class="form">
+      <label>Winner<select id="a-t"><option value="1" ${sw === 1 ? 'selected' : ''}>Team 1</option><option value="2" ${sw === 2 ? 'selected' : ''}>Team 2</option><option value="0">No score</option></select></label>
+      <label>Points<input type="number" id="a-p" min="0" value="${sp}"></label></div><button class="primary" id="a-go">Record result</button>`;
+    $('a-go').onclick = async () => { const r2 = await Engine.call(`award ${$('a-t').value} ${+$('a-p').value || 0}`); if (!r2.ok) return showErr(r2.error); S.tStarter = (st.starter % 4) + 1; S.t66 = false; S.pickSel.clear(); S.tableSetup = true; S.st = r2; render(); };
+    return;
+  }
+  if (st.status !== 'play') { p.innerHTML = `<p>Hand recorded. Use New hand setup for the next deal.</p>`; return; }
+  if (st.turn === st.me) { p.innerHTML = `<h2>Your turn</h2><p class="meta">Tap a tile in your hand. The engine's ranking is on the right.</p>`; return; }
+  const ends = st.ends;
+  const fits = t => { if (!ends) return true; const [a, b] = t.split('-').map(Number); return a === ends[0] || b === ends[0] || a === ends[1] || b === ends[1]; };
+  const poss = new Set((st.possible || []).filter(fits));
+  p.innerHTML = `<h2>What did ${esc(seatName(st.turn))} play?</h2><p class="meta">Faded tiles are impossible for that seat (played, in your hand, or a number it knocked on).</p>
+    <div class="picker" id="o-pick">${ALL.map(t => tileSVG(t, 18, { vertical: true, data: poss.has(t) ? t : '', cls: poss.has(t) ? '' : 'off' })).join('')}</div>
+    <div class="ctl" style="margin-top:10px"><button id="o-pass" ${ends ? '' : 'disabled'}>Knock (pass)</button></div>`;
+  $('o-pick').onclick = e => { const t = e.target.closest('svg[data-t]'); if (!t || !t.dataset.t) return; otherPlayed(t.dataset.t); };
+  $('o-pass').onclick = () => submitMove('pass');
+}
+async function startTableHand() {
+  S.tMe = +$('t-me').value; S.tStarter = +$('t-st').value; S.t66 = $('t-66').value === '1';
+  const s1 = +$('t-s1').value || 0, s2 = +$('t-s2').value || 0;
+  const r = await Engine.call(`table ${S.tMe} ${S.tStarter} ${S.t66 ? 1 : 0} ${[...S.pickSel].join(' ')}`);
+  if (!r.ok) return showErr(r.error);
+  await Engine.call(`score ${s1} ${s2}`);
+  S.tableSetup = false; S.ana = null; showErr('');
+  await afterChange();
+}
+function otherPlayed(t) {
+  const st = S.st, e = st.ends;
+  if (e && e[0] !== e[1]) {
+    const [a, b] = t.split('-').map(Number);
+    const fl = a === e[0] || b === e[0], fr = a === e[1] || b === e[1];
+    if (fl && fr) { S.pendingTile = t; renderChoose(); return; }
+  }
+  submitMove(t);
+}
+
+// ---------------- actions ----------------
+function showErr(m) { $('err').textContent = m || ''; }
+function clickTile(t) {
+  const st = S.st;
+  const opts = st.legal.filter(m => m.replace(/[LR]$/, '') === t);
+  if (!opts.length) return;
+  if (opts.length === 1) return submitMove(opts[0]);
+  S.pendingTile = t; renderChoose();
+}
+async function submitMove(m) {
+  if (S.busy) return;
+  S.pendingTile = null;
+  const r = await Engine.call('play ' + m);
+  if (!r.ok) { showErr(r.error); renderChoose(); return; }
+  showErr('');
+  S.ana = null;
+  await afterChange();
+}
+async function updateEval() {
+  if (!$('opt-bar').checked || !S.st || S.st.status !== 'play') { if (S.st && S.st.status !== 'play') {} return; }
+  const who = S.mode === 'table' ? '' : ($('opt-all').checked || S.mode === 'watch' ? 'all' : '1');
+  const e = await Engine.call('eval ' + who);
+  if (e.ok) S.evalv = e;
+}
+async function afterChange() {
+  const id = ++S.runId;
+  await refresh();
+  await updateEval();
+  if (id !== S.runId) return;
+  render();
+  if (S.mode === 'play') playLoop(id);
+  if (S.mode === 'table' && S.st.status === 'play' && S.st.turn === S.st.me && S.st.legal.length > 1) await hintNow();
+}
+async function hintNow() {
+  if (!S.st || S.st.status !== 'play') return;
+  $('thinking').textContent = 'Thinking...';
+  const a = await Engine.call('analyze');
+  $('thinking').textContent = '';
+  if (a.ok) { S.ana = a; render(); } else showErr(a.error);
+}
+async function botMove() {
+  $('thinking').textContent = `${seatName(S.st.turn)} is thinking...`;
+  const a = await Engine.call('bot');
+  $('thinking').textContent = '';
+  if (!a.ok) { showErr(a.error); return false; }
+  if (S.mode === 'watch') S.ana = a;  // in Play the bots' lists would show their tiles
+  return true;
+}
+async function playLoop(id) {
+  if (S.busy) return;
+  S.busy = true;
+  try {
+    while (id === S.runId && S.st.status === 'play' && S.st.turn !== 1) {
+      await sleep(+$('speed').value);
+      if (id !== S.runId) return;
+      if (!await botMove()) return;
+      await refresh(); await updateEval(); render();
+    }
+    if (id === S.runId && S.st.status === 'play' && S.st.turn === 1) {
+      if (S.st.legal.length === 1 && S.st.legal[0] === 'pass') {
+        S.flash = 'No tile fits: you knock'; render();
+        await sleep(1000);
+        S.flash = ''; S.busy = false;
+        return submitMove('pass');
+      }
+      if ($('opt-hint').checked && S.st.legal.length > 1) { S.busy = false; await hintNow(); return; }
+    }
+  } finally { S.busy = false; renderControls(); }
+}
+async function stepBot() {
+  if (S.busy || !S.st || S.st.mode !== 'match') return;
+  S.busy = true;
+  try {
+    if (S.st.status === 'handover') { await Engine.call('nexthand'); S.evalv = null; S.ana = null; }
+    else if (S.st.status === 'play') await botMove();
+    await refresh(); await updateEval(); render();
+  } finally { S.busy = false; renderControls(); }
+}
+async function watchLoop() {
+  while (S.watching && S.mode === 'watch') {
+    if (S.st.status === 'matchover') { S.watching = false; break; }
+    await stepBot();
+    await sleep(S.st.status === 'handover' ? 2200 : +$('speed').value);
+  }
+  renderControls();
+}
+async function newMatch() {
+  S.runId++; S.ana = null; S.evalv = null; S.watching = false; S.pendingTile = null; showErr('');
+  await applySettings();
+  S.st = await Engine.call('newmatch ' + Math.floor(Math.random() * 1e9));
+  await afterChange();
+}
+async function nextHand() {
+  const r = await Engine.call('nexthand');
+  if (!r.ok) return showErr(r.error);
+  S.ana = null; S.evalv = null;
+  await afterChange();
+}
+async function takeBack() {
+  if (S.busy) return;
+  S.runId++;
+  for (let k = 0; k < 40; k++) {
+    const st = await Engine.call('state 1');
+    if (!st.log.length) break;
+    const last = st.log[st.log.length - 1];
+    await Engine.call('undo');
+    if (last.seat === 1 && last.move !== 'pass') break;
+  }
+  S.ana = null;
+  await refresh(); await updateEval(); render();
+}
+async function applySettings() {
+  await Engine.call('rules ' + $('preset').value);
+  const n = +$('strength').value;
+  await Engine.call(`params samples=${n} nodes=${Engine.native ? 4000000 : 1500000} objective=${$('objective').value}`);
+}
+function setMode(m) {
+  S.mode = m; S.runId++; S.watching = false; S.ana = null; S.evalv = null; S.pendingTile = null; showErr('');
+  for (const k of ['play', 'watch', 'table']) $('tab-' + k).setAttribute('aria-pressed', String(k === m));
+  if (m === 'table') { S.tableSetup = true; S.st = { ok: true, mode: 'none', score: [0, 0], target: 100, rules: S.st ? S.st.rules : {}, log: [], history: [], counts: [7,7,7,7], voids: [[],[],[],[]], chain: [] }; renderNone(); return; }
+  newMatch().then(() => { if (m === 'watch' && S.mode === 'watch') { S.watching = true; renderControls(); watchLoop(); } });
+}
+function renderNone() {
+  ['top', 'left', 'right', 'bottom'].forEach(p => $('seat-' + p).innerHTML = '');
+  $('chain').innerHTML = ''; $('ends').textContent = ''; $('overlay').hidden = true;
+  $('msg').textContent = 'Enter your seven tiles below';
+  $('log').innerHTML = ''; $('history').innerHTML = ''; $('moves').innerHTML = ''; $('handline').textContent = ''; $('evalline').textContent = '';
+  renderTablePanel(); renderControls(); renderEvalBar();
+}
+
+$('tab-play').onclick = () => setMode('play');
+$('tab-watch').onclick = () => setMode('watch');
+$('tab-table').onclick = () => setMode('table');
+$('preset').onchange = () => { if (S.mode === 'table') applySettings(); else newMatch(); };
+$('objective').onchange = $('strength').onchange = () => applySettings();
+$('opt-bar').onchange = async () => { await updateEval(); renderEvalBar(); };
+$('opt-all').onchange = async () => { await updateEval(); renderEvalBar(); };
+$('opt-hint').onchange = () => { if ($('opt-hint').checked && S.mode === 'play' && S.st && S.st.turn === 1 && S.st.status === 'play') hintNow(); else render(); };
+let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => S.st && S.st.mode !== 'none' && render(), 120); });
+
+(async () => {
+  try { await Engine.init(); } catch (e) { $('msg').textContent = 'The engine could not start: ' + e; return; }
+  $('msg').textContent = '';
+  await newMatch();
+})();
+}
+</script>

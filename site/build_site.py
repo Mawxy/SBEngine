@@ -5,9 +5,9 @@
     python site/build_site.py --out DIR
 
     _site/index.html               Spectacular Bid      (gui/spectacular-bid.html)
-    _site/partnership/index.html   Latin Partnership    (gui/partnership-dominoes.html)
+    _site/partnership/index.html   Latin Partnership    (partnership/gui/partnership-dominoes.html)
 
-The chooser is added here and only here. The pages in gui/ stay as they are, because the same
+The chooser is added here and only here. The two pages stay as they are, because the same
 files are the Windows apps' pages and the claude.ai artifacts, where a link to the other game
 would lead nowhere. Each page is found by one line of its own HTML (in GAMES below); if a page
 changes so that the line is gone, this stops instead of publishing a site without the chooser.
@@ -21,8 +21,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (key, name in the chooser, source page, folder in the site, the line the chooser goes next to, before or after it)
 GAMES = [
     ("sb", "Spectacular Bid", "gui/spectacular-bid.html", "", '<header class="top">', "after"),
-    ("pd", "Latin Partnership", "gui/partnership-dominoes.html", "partnership", "<h1>Partnership dominoes</h1>", "before"),
+    ("pd", "Latin Partnership", "partnership/gui/partnership-dominoes.html", "partnership", "<h1>Partnership dominoes</h1>", "before"),
 ]
+
+# The Partnership page is written without a doctype or a <head>; opened as it is, a browser lays it
+# out in its old "quirks" way. This is the shell the claude.ai artifact puts around it, so the site
+# shows the page exactly as the artifact does. A page that starts with a doctype is left alone.
+SHELL = (
+    '<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>\n',
+    '\n</body></html>',
+)
 
 STYLE = """<style>
 /* The game chooser, added by site/build_site.py */
@@ -60,6 +68,8 @@ def main():
         if page.count(anchor) != 1:
             sys.exit(f"{src}: expected the line {anchor!r} once, found {page.count(anchor)}. "
                      "The page changed: fix its line in GAMES in site/build_site.py.")
+        if not page.lstrip()[:9].lower().startswith("<!doctype"):
+            page = SHELL[0] + page + SHELL[1]
         box = STYLE.replace("@PLACE@", PLACE[key]) + chooser(key, "../" if folder else "")
         page = page.replace(anchor, anchor + box if where == "after" else box + anchor)
         d = os.path.join(a.out, folder)

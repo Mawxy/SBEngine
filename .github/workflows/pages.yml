@@ -1,7 +1,7 @@
 # The public analysis site: https://mawxy.github.io/SBEngine/
 # One page a game, put together by site/build_site.py, which adds the game chooser to each:
 #   /              Spectacular Bid     gui/spectacular-bid.html
-#   /partnership/  Latin Partnership   gui/partnership-dominoes.html
+#   /partnership/  Latin Partnership   partnership/gui/partnership-dominoes.html
 # Each page holds its engine as WebAssembly, so every search runs in the visitor's browser
 # and there is no server behind it.
 # One-time setup on GitHub: Settings > Pages > Build and deployment > Source: GitHub Actions.
@@ -12,7 +12,7 @@ on:
     branches: [main]
     paths:
       - gui/spectacular-bid.html
-      - gui/partnership-dominoes.html
+      - partnership/gui/partnership-dominoes.html
       - site/**
       - .github/workflows/pages.yml
   workflow_dispatch:
