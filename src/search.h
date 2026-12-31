@@ -220,6 +220,14 @@ struct SearchStats {
     double plan_drop = 0;  //   average fall in value of the plays worked out (chips or equity points)
 };
 
+// What a bid is worth at its price, in points of game win chance for me (-50 lost .. +50 won), whatever
+// the bot bids by. For reporting only: nothing is decided with it.
+struct BidPrice {
+    int bid = 0;      // chips; 0 is nobody bidding
+    double lead = 0;  // I lead, having paid for this bid
+    double cede = 0;  // the opponent leads, having paid for it
+};
+
 struct BidEval {
     double ev_i_lead = 0;     // chips, rest of hand, if I lead
     double ev_opp_leads = 0;  // chips, rest of hand, if opponent leads
@@ -228,6 +236,7 @@ struct BidEval {
     Outcome if_i_lead;        // hand outcome for me if I lead (my best lead)
     Outcome if_opp_leads;     // hand outcome for me if the opponent leads
     int walk_away = 0;        // highest bid worth reaching in a bidding war
+    std::vector<BidPrice> prices;  // every bid either side could afford, from 0 up
     Action suggestion;        // my action now. As opener: the lowest bid (1), raised in steps while each raise is worth it
 };
 

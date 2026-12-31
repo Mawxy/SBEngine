@@ -1,0 +1,12 @@
+Flightline version 6 with the move list for BotArena's /api/analyze, built 2026-12-23 from commit 00143a5
+plus the uncommitted changes of the same day in src/search.h, src/search.cpp, src/session.h and src/session.cpp.
+The engine plays exactly as version 6; it only reports more:
+  analyze <deals> <nodes> <seed> detail   points and open ends after each play, and the price of every bid
+  position ... rank                       every legal move of a bare position, best first
+IT NEEDS read.bin, as version 6 does: start it with ..\..\..\models\round2-read (from this folder).
+
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh. File: sbcli.exe only.
+Linux build of the same source: unit tests 4,625,225 passed, 0 failed. Replies to /api/move identical to version 6
+on 409 real BotArena requests for each of N-, N and N+ (8 deals x 2000, same seeds).
+This Windows program has not been run by the builder.
+Never overwrite this folder: a changed engine is a new version in a new folder.

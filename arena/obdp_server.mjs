@@ -6,6 +6,8 @@
 //                                          non-jockey it opens at 5 at most and never raises
 //   /api/health, /api/move (also POST /)   the default bot (--bot, N unless told otherwise)
 //   /api/bots                              which bots are up, and their paths
+//   .../api/analyze beside every .../api/move: the best plays or bids here, ranked, with the chance of
+//                                          winning the game after each (BotArena, 2026-12)
 // Each bot is its own sbcli process (sbcli --bot ...), so the three can be in different games at
 // once. A bot whose engine can't start (N and N+ need --models) answers 503 on its paths.
 //
@@ -118,7 +120,7 @@ const defaultEngine = () => {
   for (const k of order) if (engines[k] && engines[k].up) return engines[k];
   return engines[order[0]] || Object.values(engines)[0];
 };
-const botList = () => Object.values(engines).map((E) => ({ bot: E.key, name: E.bot.name, version: E.bot.version, up: E.up, ...(E.up ? { models: E.modelsLine } : { error: E.error }), health: E.prefix + "/api/health", move: E.prefix + "/api/move", default: E === defaultEngine() }));
+const botList = () => Object.values(engines).map((E) => ({ bot: E.key, name: E.bot.name, version: E.bot.version, up: E.up, ...(E.up ? { models: E.modelsLine } : { error: E.error }), health: E.prefix + "/api/health", move: E.prefix + "/api/move", analyze: E.prefix + "/api/analyze", default: E === defaultEngine() }));
 
 const health = (E, prefix) => ({
   status: "ok",
@@ -132,6 +134,7 @@ const health = (E, prefix) => ({
   scoringModel: "all_fives_open_ends",
   avgLatencyMs: E.latencies.length ? Math.round(E.latencies.reduce((a, b) => a + b, 0) / E.latencies.length) : 50,
   moveEndpoint: prefix + "/api/move",
+  analyzeEndpoint: prefix + "/api/analyze",
 });
 
 const tileCode = (s) => {
@@ -252,15 +255,19 @@ function parseTurnPrompt(text) {
   return { rack, plays, bone, oppCount: oppLine ? tilesOf(oppLine).length : null, you, opp, target, bidding: bidding && !started && plays.length === 0 };
 }
 
+// The engine command for a prompt read by parseTurnPrompt.
+function positionCmd(t) {
+  const mine = Math.max(1, Math.round((t.target - t.opp) / 5)), theirs = Math.max(1, Math.round((t.target - t.you) / 5));
+  let cmd = `position ${t.rack.join(" ")} plays ${t.plays.join(" ")} pools ${mine} ${theirs}`;
+  if (t.oppCount) cmd += ` opp ${t.oppCount}`; else if (t.bone !== null) cmd += ` bone ${t.bone}`;
+  return cmd + ` search ${dets} ${nodes} ${++seq}`;
+}
+
 async function promptMove(E, text) {
   const t = parseTurnPrompt(text);
   if (t.bidding) return [200, noBidReply(`${E.bot.name} passes (bid read from a non-standard prompt)`)];
   if (!t.rack.length) return [400, { error: "INVALID_SBG", message: "no rack found (expected a you: line with your tiles)" }];
-  const mine = Math.max(1, Math.round((t.target - t.opp) / 5)), theirs = Math.max(1, Math.round((t.target - t.you) / 5));
-  let cmd = `position ${t.rack.join(" ")} plays ${t.plays.join(" ")} pools ${mine} ${theirs}`;
-  if (t.oppCount) cmd += ` opp ${t.oppCount}`; else if (t.bone !== null) cmd += ` bone ${t.bone}`;
-  cmd += ` search ${dets} ${nodes} ${++seq}`;
-  const r = await E.send(cmd);
+  const r = await E.send(positionCmd(t));
   if (!r.ok) return [400, { error: "INVALID_SBG", message: r.error }];
   if (r.action !== "play") return [200, plainReply(r.action, r.action === "draw" ? "No legal play" : "No legal play, boneyard empty")];
   const bad = rejectedPlays(text);
@@ -354,6 +361,31 @@ function rejectedPlays(text) {
 }
 const playKey = (tile, dir) => (+tile[0] >= +tile[1] ? tile[0] + tile[1] : tile[1] + tile[0]) + "@" + (dir || "C");
 
+// Inside a request: play the transcript through on the engine and return where it stands, or null when
+// it is not a game the strict reader accepts. If it does not fit the board, it is tried once more with
+// the lead mirrored.
+async function replaySbg(E, text) {
+  const replay = async (t) => {
+    const im = await E.send("import " + t.replace(/\r/g, "").replace(/\n/g, "\\n"));
+    if (!im.ok) return null;
+    let s = null;
+    for (const c of im.log) {
+      s = await E.send(c);
+      if (!s.ok) return null;
+    }
+    return s;
+  };
+  const st = await replay(text);
+  if (st) return st;
+  const alt = mirroredLead(text);
+  return alt ? replay(alt) : null;
+}
+function notMyTurn(st) {
+  if (st.phase !== "play" && st.phase !== "bidding") return [409, { error: "NO_MOVE_EXPECTED", message: `the game is in phase ${st.phase}` }];
+  if (st.toMove !== st.me) return [409, { error: "NOT_YOUR_TURN", message: `seat ${st.toMove} is to act; this transcript is from seat ${st.me}` }];
+  return null;
+}
+
 // A turn prompt -> the engine's move for "you". Valid One Side .sbg is replayed in full (history
 // and inference); anything the strict reader rejects goes through parseTurnPrompt instead.
 function sbgMove(E, text, opts = {}) {
@@ -362,26 +394,10 @@ function sbgMove(E, text, opts = {}) {
   const nonJockey = /The Post\s*\(opp\)/i.test(header);
   const bad = rejectedPlays(text);
   return E.exclusive(async () => {
-    // Replay the transcript; if it does not fit the board, try it once more with the lead mirrored.
-    const replay = async (t) => {
-      const im = await E.send("import " + t.replace(/\r/g, "").replace(/\n/g, "\\n"));
-      if (!im.ok) return null;
-      let s = null;
-      for (const c of im.log) {
-        s = await E.send(c);
-        if (!s.ok) return null;
-      }
-      return s;
-    };
-    let st = await replay(text);
-    if (!st) {
-      const alt = mirroredLead(text);
-      st = alt ? await replay(alt) : null;
-      if (st) text = alt;
-      else return promptMove(E, text);
-    }
-    if (!st || (st.phase !== "play" && st.phase !== "bidding")) return [409, { error: "NO_MOVE_EXPECTED", message: `the game is in phase ${st && st.phase}` }];
-    if (st.toMove !== st.me) return [409, { error: "NOT_YOUR_TURN", message: `seat ${st.toMove} is to act; this transcript is from seat ${st.me}` }];
+    const st = await replaySbg(E, text);
+    if (!st) return promptMove(E, text);
+    const no = notMyTurn(st);
+    if (no) return no;
     const a = await E.send(`analyze ${dets} ${nodes} ${++seq}`);
     if (!a.ok) return [500, { error: "ENGINE_ERROR", message: a.error }];
     let n = a.suggestion;
@@ -434,13 +450,104 @@ function sbgMove(E, text, opts = {}) {
       return [200, playReply(hi, lo, "C", `Lead ${hi}-${lo}` + note, gw)];
     }
     const end = (st.layout.ends || []).find((e) => e.dir === dir);
-    const match = end ? end.pip : +tile[0];
-    const other = +tile[0] === match ? +tile[1] : +tile[0];
-    // Layout-consistent orientation (.sbg spec, section 5): right and up [matching-outward], left and down [outward-matching].
-    const [pa, pb] = dir === "R" || dir === "U" ? [match, other] : [other, match];
+    const [pa, pb] = laid(tile, dir, end ? end.pip : +tile[0]);
     const d = ARM[dir] ? dir : "R";
     return [200, playReply(pa, pb, d, `${pa}-${pb} to ${ARM[d]}` + note, gw)];
   });
+}
+
+// The pips of a tile as they lie on an arm (.sbg spec, section 5): right and up [matching-outward],
+// left and down [outward-matching]. match is the pip of the end it is played on.
+function laid(tile, dir, match) {
+  const other = +tile[0] === match ? +tile[1] : +tile[0];
+  return dir === "R" || dir === "U" ? [match, other] : [other, match];
+}
+
+// ---- /api/analyze: up to seven options for "you", best first by the chance of winning the game after each.
+const ANALYZE_MAX = 7;
+const pct2 = (x) => Math.round(Math.max(0, Math.min(100, x)) * 100) / 100;
+// One option in the shape the arena's spec gives (AnalyzeMoveEntry).
+function playEntry(tile, dir, match, gwc, pts, ends) {
+  const hi = Math.max(+tile[0], +tile[1]), lo = Math.min(+tile[0], +tile[1]);
+  const [a, b] = !dir || dir === "C" ? [hi, lo] : laid(tile, dir, match);
+  const r = playReply(a, b, dir && dir !== "C" ? dir : "C");
+  return { action: "play", moveText: r.moveText, move: r.move, tile: r.tile, arm: r.arm, scoredPoints: pts, newOpenEnds: ends, gwc: pct2(gwc) };
+}
+const otherEntry = (action, gwc) => ({ action, moveText: action, move: action, scoredPoints: 0, gwc: pct2(gwc) });
+
+// What each bid is worth once the auction is over. prices: [points, I lead having paid it, they lead
+// having paid it], in points of game win chance for me. Either side can raise or accept, so a bid is worth the
+// least the other side can leave me with, and what I can answer to a raise counts too. The other side is taken
+// to see the lead as I do: it knows its own tiles, so in a real auction it may stop sooner or go further.
+function auction(prices, standing, maxMe, maxOpp) {
+  const at = new Map(prices.map(([b, lead, cede]) => [b, { lead, cede }]));
+  const top = Math.max(...at.keys()), mine = new Map(), theirs = new Map();  // value of my bid b / of their bid b standing
+  for (let b = top; b >= 5; b -= 5) {
+    let r = Infinity, m = -Infinity;
+    for (let x = b + 5; x <= top; x += 5) {
+      if (x <= maxOpp) r = Math.min(r, theirs.get(x));
+      if (x <= maxMe) m = Math.max(m, mine.get(x));
+    }
+    mine.set(b, Math.min(at.get(b).lead, r));
+    theirs.set(b, Math.max(at.get(b).cede, m));
+  }
+  const out = [{ points: null, v: at.get(standing) ? at.get(standing).cede : at.get(0).cede }];  // no bid, or accept
+  for (let b = standing + 5; b <= Math.min(maxMe, top); b += 5) out.push({ points: b, v: mine.get(b) });
+  return out;
+}
+
+async function analyzeSbg(E, text) {
+  text = normalizeLead(cleanTranscript(text));
+  const bad = rejectedPlays(text);
+  return E.exclusive(async () => {
+    const st = await replaySbg(E, text);
+    if (!st) return analyzePrompt(E, text, bad);
+    const no = notMyTurn(st);
+    if (no) return no;
+    const a = await E.send(`analyze ${dets} ${nodes} ${++seq} detail`);
+    if (!a.ok) return [500, { error: "ENGINE_ERROR", message: a.error }];
+    const sign = st.me === 1 ? 1 : -1;  // analysis values are from Seat 1's side
+    if (a.kind === "bid") {
+      if (!Array.isArray(a.prices)) return [501, { error: "ENGINE_TOO_OLD", message: "this sbcli does not report bids at their prices" }];
+      const cur = st.bid.current * 5, list = auction(a.prices, cur, st.bid.maxMe * 5, st.bid.maxOpp * 5);
+      // Bids that are worth the same come lowest first, the engine's own choice before the rest.
+      const own = (x) => (x.points === null ? a.suggestion === "b0" || a.suggestion === "a" : a.suggestion === `b${x.points}`);
+      list.forEach((x) => { x.gwc = Math.round(Math.max(0.01, Math.min(99.99, 50 + x.v)) * 100) / 100; });
+      list.sort((x, y) => y.gwc - x.gwc || own(y) - own(x) || (x.points ?? 0) - (y.points ?? 0));
+      return [200, list.slice(0, ANALYZE_MAX).map(({ points, gwc }) => {
+        const text = points !== null ? `bid ${pts3(points / 5)}` : cur ? `accept ${pts3(cur / 5)}` : "no bid";
+        return { action: points === null ? "pass" : "bid", moveText: text, move: text, bid: (points ?? 0) / 5, bidPoints: points ?? 0, scoredPoints: 0, gwc };
+      })];
+    }
+    const list = (a.moves || []).map((m) => {
+      // N+ ranks by the chance itself. N and N- play by chips, so theirs is the game chance of the same lines.
+      const gwc = a.unit === "equity" ? 50 + sign * m.ev : 100 * m.game;
+      if (m.n[0] === "d") return otherEntry("draw", gwc);
+      if (m.n === "p") return otherEntry("pass", gwc);
+      const tile = m.n.slice(0, 2), dir = (m.n.split("@")[1] || "")[0], end = (st.layout.ends || []).find((e) => e.dir === dir);
+      return bad.has(playKey(tile, dir)) ? null : playEntry(tile, dir, end ? end.pip : +tile[0], gwc, m.pts, m.ends);
+    }).filter(Boolean);
+    return ranked(list);
+  });
+}
+function ranked(list) {
+  if (!list.length) return [409, { error: "NO_MOVE_EXPECTED", message: "no legal move here" }];
+  return [200, list.sort((x, y) => y.gwc - x.gwc).slice(0, ANALYZE_MAX)];
+}
+// A prompt the strict reader does not accept (the arena's own probe is one: its rack is short and the lead
+// is not in it): the board and rack it shows, searched with no history.
+async function analyzePrompt(E, text, bad) {
+  const t = parseTurnPrompt(text);
+  if (t.bidding) return [422, { error: "INVALID_SBG", message: "the auction could not be read from this transcript" }];
+  if (!t.rack.length) return [400, { error: "INVALID_SBG", message: "no rack found (expected a you: line with your tiles)" }];
+  const r = await E.send(positionCmd(t) + " rank");
+  if (!r.ok) return [400, { error: "INVALID_SBG", message: r.error }];
+  if (!Array.isArray(r.moves)) return [501, { error: "ENGINE_TOO_OLD", message: "this sbcli does not rank a bare position" }];
+  return ranked(r.moves.map((m) => {
+    const gwc = r.unit === "equity" ? 50 + m.ev : 100 * m.game;  // from my side here
+    if (m.action !== "play") return otherEntry(m.action, gwc);
+    return bad.has(playKey(m.tile, m.dir)) ? null : playEntry(m.tile, m.dir, m.endPip, gwc, m.pts, m.ends);
+  }).filter(Boolean));
 }
 
 async function move(E, body) {
@@ -490,12 +597,24 @@ const server = http.createServer((req, res) => {
       const E = named ? engines[named] : defaultEngine();
       const prefix = named ? "/" + parts[1] : "";
       const url = named ? "/" + parts.slice(2).join("/") : full;
-      botKey = E && (url === "/api/move" || url === "/move" || url === "/api/health" || url === "/health" || url === "/") ? E.key : undefined;
+      const isAnalyze = url === "/api/analyze" || url === "/analyze";
+      botKey = E && (isAnalyze || url === "/api/move" || url === "/move" || url === "/api/health" || url === "/health" || url === "/") ? E.key : undefined;
       if (req.method === "OPTIONS") { status = 204; out = null; }
       else if (req.method === "GET" && !named && (url === "/api/bots" || url === "/bots")) { status = 200; out = { bots: botList() }; }
       else if (named && !E) { status = 404; out = { error: "BOT_NOT_STARTED", message: `${named} is not one of this server's bots (--bots)` }; }
       else if (!E.up && botKey) { status = 503; out = { error: "BOT_UNAVAILABLE", message: `${E.bot.name}: ${E.error}` }; }
       else if (req.method === "GET" && (url === "/api/health" || url === "/health" || url === "/")) { status = 200; out = health(E, prefix); }
+      else if (isAnalyze) {
+        if (req.method !== "POST") { status = 405; out = { error: "POST required" }; }
+        else {
+          try { parsed = JSON.parse(body || "null"); } catch { parsed = undefined; }
+          const text = parsed === undefined ? body : parsed && typeof parsed === "object" ? parsed.sbg ?? parsed.prompt : null;
+          if (parsed && typeof parsed === "object" && ((parsed.gameCategory && parsed.gameCategory !== "dominoes") || (parsed.variant && parsed.variant !== VARIANT)))
+            [status, out] = [422, { error: "INCOMPATIBLE_RULE_MISMATCH", message: `this bot plays ${VARIANT}` }];
+          else if (typeof text === "string" && text.trim()) [status, out] = await analyzeSbg(E, text);
+          else [status, out] = [400, { error: "INVALID_REQUEST", message: 'send a One Side .sbg transcript, or JSON with it in "sbg"' }];
+        }
+      }
       else if (url === "/api/move" || url === "/move" || (url === "/" && req.method === "POST")) {
         if (req.method !== "POST") { status = 405; out = { error: "POST required" }; }
         else {
@@ -528,7 +647,7 @@ const server = http.createServer((req, res) => {
     res.end(out === null ? "" : textReply ? (out.moveText || out.line) : JSON.stringify(out));
     const entry = { time: new Date().toISOString(), bot: botKey, ...(variantName ? { variant: variantName } : {}), method: req.method, url: req.url, from: req.headers["x-forwarded-for"] || req.socket.remoteAddress, ua: req.headers["user-agent"], type: req.headers["content-type"], accept: req.headers["accept"], sent: textReply ? "text" : "json", body: parsed ?? (body || undefined), status, reply: out, ms: Date.now() - t0 };
     fs.appendFile(logFile, JSON.stringify(entry) + "\n", () => {});
-    console.log(`${entry.time} ${botKey ? "[" + botKey + "] " : ""}${req.method} ${req.url} -> ${status} ${out && out.move !== undefined ? out.move ?? out.action : ""} (${entry.ms} ms)`);
+    console.log(`${entry.time} ${botKey ? "[" + botKey + "] " : ""}${req.method} ${req.url} -> ${status} ${Array.isArray(out) ? `${out.length} options, best ${out[0].moveText} ${out[0].gwc}%` : out && out.move !== undefined ? out.move ?? out.action : ""} (${entry.ms} ms)`);
   });
 });
 await Promise.all(Object.values(engines).map((E) => E.ready));

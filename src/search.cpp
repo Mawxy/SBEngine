@@ -1214,8 +1214,9 @@ BidEval analyze_bid(const View& v, const SearchParams& p_in, SearchStats* stats)
         bs.bid_at = v.current_bid();
         bs.mine.resize(D), bs.mine_oc.resize(D), bs.mine_ge.resize(D);
         bs.theirs.resize(D), bs.theirs_oc.resize(D), bs.theirs_ge.resize(D);
-        // Equity bidding: where each sampled hand ends (pools, next jockey) when nothing is paid.
-        bs.mine_end.resize(p_in.equity ? D : 0), bs.theirs_end.resize(p_in.equity ? D : 0);
+        // Where each sampled hand ends (pools, next jockey) when nothing is paid: what equity bidding
+        // decides with, and what every bot's prices are reported from.
+        bs.mine_end.resize(D), bs.theirs_end.resize(D);
     }
     SearchParams p = p_in;
     p.seed = bs.seed;  // searches added later in the auction (a price searched) sample the same deals
@@ -1239,11 +1240,11 @@ BidEval analyze_bid(const View& v, const SearchParams& p_in, SearchStats* stats)
         s.root_values(a, leads, mine[d]);
         mine_oc[d].resize(leads.size());
         mine_ge[d].resize(leads.size());
-        if (p.equity) mine_end[d].resize(leads.size());
+        mine_end[d].resize(leads.size());
         for (size_t i = 0; i < leads.size(); ++i) {
             Game c = a;
             c.apply(leads[i]);
-            mine_oc[d][i] = s.follow_line(c, me, &mine_ge[d][i], p.equity ? &mine_end[d][i] : nullptr);
+            mine_oc[d][i] = s.follow_line(c, me, &mine_ge[d][i], &mine_end[d][i]);
         }
         std::vector<int> vals;
         Game b = g;
@@ -1254,7 +1255,7 @@ BidEval analyze_bid(const View& v, const SearchParams& p_in, SearchStats* stats)
         theirs[d] = -vals[bi] / 100.0;
         Game c = b;
         c.apply(theirs_acts[bi]);
-        theirs_oc[d] = s.follow_line(c, me, &theirs_ge[d], p.equity ? &theirs_end[d] : nullptr);
+        theirs_oc[d] = s.follow_line(c, me, &theirs_ge[d], &theirs_end[d]);
     });
     bs.valid = true;
 
@@ -1478,6 +1479,31 @@ BidEval analyze_bid(const View& v, const SearchParams& p_in, SearchStats* stats)
             }
             r.suggestion = raise ? Action::make_bid(next) : Action::accept();
         }
+    }
+
+    // For reporting: every bid at its price, by game win chance for all three bots. The same numbers
+    // the equity bidder decides with (searched prices where it searched them, the quick ones elsewhere).
+    {
+        const auto lead_q = [&](int c) {
+            if (const auto it = win_memo.find(c); p.equity && it != win_memo.end()) return it->second;
+            double e = 0;
+            for (int d = 0; d < D; ++d) e += game_edge_after(mine_end[d][best_i], me, c, 0);
+            return 100.0 * e / D;
+        };
+        const auto cede_q = [&](int c) {
+            if (const auto it = concede_memo.find(c); p.equity && it != concede_memo.end()) return it->second;
+            double e = 0;
+            for (int d = 0; d < D; ++d) e += game_edge_after(theirs_end[d], me, 0, c);
+            return 100.0 * e / D;
+        };
+        const double gap = lead_q(0) - cede_q(0);
+        const double held = p.post_by_score ? post_by_score(v.pool(me), v.pool(opp), gap)
+                                            : post_calibration(std::min(v.pool(me), v.pool(opp)), std::max(v.pool(me), v.pool(opp)), gap);
+        const double shift = (gap - held) / 2;
+        const auto in = [](double x) { return std::clamp(x, -50.0, 50.0); };
+        for (int b = 0; b <= std::max(v.max_bid(me), v.max_bid(opp)); ++b)
+            r.prices.push_back({b, busts(me, b) ? -50.0 : in(lead_q(v.bid_cost(me, b)) - shift),
+                                busts(opp, b) ? 50.0 : in(cede_q(v.bid_cost(opp, b)) + shift)});
     }
     if (stats) *stats = st;
     return r;

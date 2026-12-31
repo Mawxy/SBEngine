@@ -292,6 +292,22 @@ std::string side_json(const Outcome& o) {
            ",\"loss\":" + num(o.loss()) + ",\"game\":" + num(o.game);
 }
 
+// What a play leaves on the table: the points it scores and the pips that can be played on next
+// (one for each place, the spinner's free sides included). Nothing for a draw or a pass.
+std::string after_json(const Layout& before, const Action& a) {
+    if (a.kind != Action::Play) return "";
+    Layout l = before;
+    l.play(a.tile, a.target);
+    const int c = l.count();
+    std::string s = ",\"pts\":" + std::to_string(c > 0 && c % 5 == 0 ? c : 0) + ",\"ends\":[";
+    bool first = true;
+    const auto add = [&](int pip) { s += (first ? "" : ",") + std::to_string(pip); first = false; };
+    for (int i = 0; i < l.arm_count(); ++i) add(l.arm(i).pip);
+    if (l.spinner_open())
+        for (int i = l.arm_count(); i < (l.arm_count() < 2 ? 2 : 4); ++i) add(l.spinner_pip());
+    return s + "]";
+}
+
 // Hand outcome by seat, given Seat 1's side.
 std::string hand_json(const Outcome& s1) {
     return "{\"s1Out\":" + num(s1.out) + ",\"s1Win\":" + num(s1.win()) + ",\"tie\":" + num(s1.tie) +
@@ -541,18 +557,23 @@ std::string Session::command(const std::string& line) {
     const std::string& cmd = args[0];
 
     if (cmd == "position") {
-        // position <my tiles> ends <pips...> [opp <n>] [pools <mine> <theirs>] [search <dets> <nodes> <seed>]
-        // A bare position with no history (see layout_from_ends). Replies with the engine's move.
+        // position <my tiles> ends <pips...> [opp <n>] [pools <mine> <theirs>] [search <dets> <nodes> <seed>] [rank]
+        // A bare position with no history (see layout_from_ends). Replies with the engine's move, or with
+        // "rank" with every legal move, best first.
         TileMask hand = 0;
         std::vector<int> ends;
         std::vector<std::string> plays;
-        bool use_plays = false;
+        bool use_plays = false, rank = false;
         int opp_n = -1, bone_n = -1, pool_me = 30, pool_opp = 30, dets = 32;
         long long nodes = 20000;
         unsigned long long seed = 1;
         std::string mode = "hand", err;
         for (size_t i = 1; i < args.size(); ++i) {
             const std::string& w = args[i];
+            if (w == "rank") {
+                rank = true;
+                continue;
+            }
             if (w == "ends" || w == "opp" || w == "pools" || w == "search" || w == "plays" || w == "bone") {
                 mode = w;
                 use_plays |= w == "plays";
@@ -607,6 +628,20 @@ std::string Session::command(const std::string& line) {
         p.determinizations = dets;
         p.nodes_per_det = nodes;
         p.seed = seed;
+        if (rank) {
+            const auto moves = analyze_moves(v, p);
+            std::string s = "{\"ok\":true,\"unit\":" + q(equity_ ? "equity" : "chips") + ",\"moves\":[";
+            for (size_t i = 0; i < moves.size(); ++i) {
+                const Action& m = moves[i].action;
+                s += std::string(i ? "," : "") + "{\"action\":" + q(m.kind == Action::Play ? "play" : m.kind == Action::Draw ? "draw" : "pass");
+                if (m.kind == Action::Play)
+                    s += ",\"tile\":" + q(tile_code(m.tile)) +
+                         ",\"endPip\":" + std::to_string(m.target == kTargetLead ? -1 : m.target == kTargetSpinner ? L.spinner_pip() : L.arm(m.target).pip) +
+                         ",\"dir\":" + q(std::string(1, m.target == kTargetLead ? 'C' : m.target == kTargetSpinner ? next_free_dir(dir, L) : dir[m.target]));
+                s += ",\"ev\":" + num(moves[i].ev) + "," + side_json(moves[i].outcome) + after_json(L, m) + "}";
+            }
+            return s + "]}";
+        }
         const Action a = choose_action(v, p);
         std::string s = "{\"ok\":true,\"layout\":" + q(L.to_string()) + ",\"action\":";
         if (a.kind != Action::Play) return s + q(a.kind == Action::Draw ? "draw" : "pass") + "}";
@@ -647,7 +682,8 @@ std::string Session::command(const std::string& line) {
         const int dets = args.size() > 1 ? std::max(1, std::atoi(args[1].c_str())) : 32;
         const long long nodes = args.size() > 2 ? std::max(100LL, std::atoll(args[2].c_str())) : 20000;
         const unsigned long long seed = args.size() > 3 ? std::strtoull(args[3].c_str(), nullptr, 10) : 1;
-        return analyze_json(dets, nodes, seed);
+        // "detail" adds what a move list for others needs: points and open ends after each play, bids at their prices.
+        return analyze_json(dets, nodes, seed, args.size() > 4 && args[4] == "detail");
     }
     if (cmd == "review") {
         if (!started_ || hands_.empty()) return err_json("nothing to review");
@@ -1331,7 +1367,7 @@ std::string Session::state_json(int seat) const {
     return s;
 }
 
-std::string Session::analyze_json(int dets, long long nodes, unsigned long long seed) const {
+std::string Session::analyze_json(int dets, long long nodes, unsigned long long seed, bool detail) const {
     // Every value is reported from Seat 1's side: + favors Seat 1, - favors Seat 2
     // (like chess engines reporting from White's side).
     SearchParams p;
@@ -1391,6 +1427,14 @@ std::string Session::analyze_json(int dets, long long nodes, unsigned long long 
              ",\"leadValue\":" + num(b.lead_value) + ",\"walkAway\":" + std::to_string(b.walk_away) +
              ",\"hand1\":" + hand_json(me_ == 0 ? mine1 : theirs1) + ",\"hand2\":" + hand_json(me_ == 0 ? theirs1 : mine1);
         if (v.to_move() == me_) s += ",\"suggestion\":" + q(move_code(v.layout(), diag_, b.suggestion));
+        // Every bid at its price, in points of game win chance: [bid in points, I lead having paid it,
+        // the other side leads having paid it]. From my side here, unlike the rest.
+        if (detail) {
+            s += ",\"prices\":[";
+            for (size_t i = 0; i < b.prices.size(); ++i)
+                s += (i ? ",[" : "[") + std::to_string(5 * b.prices[i].bid) + "," + num(b.prices[i].lead) + "," + num(b.prices[i].cede) + "]";
+            s += "]";
+        }
     } else if (v.phase() == Phase::Play) {
         if (v.to_move() == me_) {
             const auto moves = analyze_moves(v, p, &st);
@@ -1400,7 +1444,7 @@ std::string Session::analyze_json(int dets, long long nodes, unsigned long long 
             for (size_t i = 0; i < moves.size(); ++i) {
                 if (i) s += ',';
                 s += "{\"n\":" + q(move_code(v.layout(), diag_, moves[i].action)) + ",\"ev\":" + num(sgn * moves[i].ev) +
-                     ",\"se\":" + num(moves[i].se) + "," + side_json(moves[i].outcome) + "}";
+                     ",\"se\":" + num(moves[i].se) + "," + side_json(moves[i].outcome) + (detail ? after_json(v.layout(), moves[i].action) : "") + "}";
             }
             s += "]";
         } else {

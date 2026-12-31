@@ -176,7 +176,7 @@ private:
     std::string exec_move(const std::string& code);
     void replay();
     std::string state_json(int seat = 0) const;
-    std::string analyze_json(int dets, long long nodes, unsigned long long seed) const;
+    std::string analyze_json(int dets, long long nodes, unsigned long long seed, bool detail = false) const;
     std::string review_json(int dets, long long nodes, unsigned long long seed) const;
     std::string peek_json() const;
     std::string record_text(const std::string& date = "") const;
