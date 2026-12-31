@@ -1,0 +1,47 @@
+# The engine by itself, for people to download: sbcli, the trained networks and a short guide,
+# one archive a platform, attached to a GitHub release of the version's tag.
+# Started by hand: Actions > Engine release > Run workflow, and give the tag (v6).
+# The tag must already be on GitHub (git push origin main --tags).
+# desktop/package_engine.py does the work and runs the same way on any PC.
+name: Engine release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag to package (for example v6)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0      # the tags, and the source at the tag
+      - name: Build the archives
+        run: |
+          git rev-parse --verify "refs/tags/$TAG"
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet ziglang==0.13.0
+          .venv/bin/python desktop/package_engine.py --ref "$TAG" --out release --quiet
+      - name: The Linux program answers
+        run: |
+          mkdir try && tar -xzf "release/Flightline-$TAG-linux-x64.tar.gz" -C try
+          cd "try/Flightline-$TAG-linux-x64"
+          printf 'id\nnew 1\nhand 66 65 54 43 32 21 10 lead 1\nanalyze 8 2000 1\nquit\n' | ./flightline.sh | tee out.txt
+          test "$(grep -c '"ok":true' out.txt)" = 4
+      - name: Publish the release
+        run: |
+          notes="Flightline $TAG, the Spectacular Bid engine by itself (no window). Unpack and read README.txt. The analysis board in a browser: https://mawxy.github.io/SBEngine/"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --verify-tag --title "Flightline $TAG" --notes "$notes"
+          fi

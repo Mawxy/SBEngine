@@ -1,0 +1,41 @@
+# The public analysis page: https://mawxy.github.io/SBEngine/
+# It is gui/spectacular-bid.html and nothing else. The page holds the engine as WebAssembly,
+# so every search runs in the visitor's browser and there is no server behind it.
+# One-time setup on GitHub: Settings > Pages > Build and deployment > Source: GitHub Actions.
+name: Analysis page
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - gui/spectacular-bid.html
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: The page as the site's index
+        run: |
+          mkdir _site
+          cp gui/spectacular-bid.html _site/index.html
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
