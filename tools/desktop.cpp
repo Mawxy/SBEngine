@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -30,6 +31,7 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <vector>
 
 #include "gui_html.h"      // generated: const unsigned char kGuiHtml[]; const unsigned long kGuiHtmlLen;
@@ -60,6 +62,7 @@ namespace {
 int g_port = 47615;  // fixed, so the page's saved game survives restarts
 std::string g_models = "classic evaluation";  // what the versions loaded
 std::string g_models_from;                    // where from
+std::string g_models_id;                      // a fingerprint of the files: the page files saved analysis under it
 bool g_have_models = false;
 std::atomic<long long> g_last_ping{0};
 std::atomic<bool> g_pinged{false};
@@ -130,7 +133,7 @@ std::string info_json() {
         s += std::string(first ? "" : ",") + "{\"v\":" + json_str(e.v) + ",\"tag\":" + json_str(e.tag) + ",\"what\":" + json_str(e.what) + "}";
         first = false;
     }
-    return s + "],\"trained\":" + (g_have_models ? "true" : "false") + ",\"models\":" + json_str(g_models) + ",\"modelsFrom\":" + json_str(g_models_from) + "}";
+    return s + "],\"trained\":" + (g_have_models ? "true" : "false") + ",\"models\":" + json_str(g_models) + ",\"modelsFrom\":" + json_str(g_models_from) + ",\"modelsId\":" + json_str(g_models_id) + "}";
 }
 
 void handle(sock_t s) {
@@ -248,6 +251,17 @@ static void load_models() {
             out.write(reinterpret_cast<const char*>(m.data), static_cast<std::streamsize>(m.size));
         }
         g_models_from = "round 2, built into the app";
+    }
+    uint32_t h = 0x811c9dc5u;  // FNV-1a over the three files, the same sum as the page's own
+    bool any = false;
+    for (const char* f : {"bid.bin", "eval.bin", "info.bin"}) {
+        std::ifstream in(dir + "/" + f, std::ios::binary);
+        for (std::istreambuf_iterator<char> it(in), end; it != end; ++it) h = (h ^ static_cast<unsigned char>(*it)) * 0x01000193u, any = true;
+    }
+    if (any) {
+        char hex[16];
+        std::snprintf(hex, sizeof hex, "%x", static_cast<unsigned>(h));
+        g_models_id = hex;
     }
     for (const EngineVersion& e : kVersions) {
         const std::string sum = e.load(dir);

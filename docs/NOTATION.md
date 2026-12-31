@@ -90,7 +90,7 @@ The first hand, and any hand after a blocked hand, has no auction. The player wi
 ## Game records (.sbg)
 Game records use the `.sbg` format in [SBG_FORMAT.md](SBG_FORMAT.md): fixed-width text with one line per action, tiles as `[a-b]` and arms as arrows. Moves typed into the engine still use the notation above.
 
-To get a record of a game played in the app, open the game log, press **Record**, then **Copy record** or **Download .sbg**. To replay one, paste it (or open the file) under **Replay a saved game** on the New game screen. Records without a `[Seed]` replay from the `[View]` seat.
+To get a record of a game played in the app, press **Record** on the score sheet, then **Copy** or **Download .sbg**. To replay one, open the file or paste it under **Replay and grade a game** on the start screen. Records without a `[Seed]` replay from the `[View]` seat.
 
 The older record format (`#1 lead 1`, `h1:` lines and one line of moves per hand) still replays, and `record legacy` still writes it. Its bids are in chips (`b3`).
 
