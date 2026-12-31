@@ -1,0 +1,16 @@
+Flightline version 6, built 2026-12-22 from tag v6 (commit 470afde), nothing else.
+Version 5 that reads the opponent's plays: the deals it searches are drawn by how likely the opponent's
+plays since their last draw were from each hand they could hold (a choice model, read.bin).
+Bids are version 5's. The post table by the score is in the code but off (SB_POST=table turns it on).
+
+IT NEEDS read.bin: start it with the models folder ..\..\..\models\round2-read (from this folder).
+With a models folder that has no read.bin it plays as version 5. SB_READ=0 also turns reading off.
+The id command and the server's first lines say "choice model" when the reading is on.
+
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh.
+Files: sbcli.exe, sbcheck.exe, sbsweep.exe, sbtable.exe, sbbench.exe, sbread.exe. The app and sbtrain are not built here.
+The programs report themselves as v6.0. Table9 is compiled in.
+Linux build of the same source: unit tests 4,625,225 passed, 0 failed. The same moves as the reading test build
+(versions\read-test with SB_READ=1 and SB_POST=knots) on 1,226 decisions in 12 games; that build won 53.4% of
+10,000 games against version 5 on 2026-12-16. These Windows programs have not been run by the builder.
+Never overwrite this folder: a changed engine is a new version in a new folder.

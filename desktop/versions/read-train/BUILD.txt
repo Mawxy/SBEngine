@@ -1,0 +1,6 @@
+sbread.exe for training the reading model on one opponent, built 2026-12-23 for desktop\Run-Train-Bonecrusher.bat.
+Source: version 6 (commit 6b6008b) plus new options in tools/sbread.cpp: --player, --from, --lr, --mix, --holdout,
+--csv and the score command. The engine that plays is not in this folder and has not changed: use versions\v6.
+New here too: BotArena records with a non-double lead written the wrong way round are read to the end.
+versions\v6\sbread.exe stops partway through about half of the games of such a record. Do not train with it.
+Compiler: zig 0.13.0 (x86_64-windows-gnu), flags as in desktop/build_windows.sh. Cross-built, not run on Windows.
